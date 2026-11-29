@@ -314,7 +314,7 @@ Python 3.9 以上。答案自動送回 agent 需要 Claude Code；其他 agent �
 
 - **需要 Git for Windows**。Claude Code 在 Windows 上用 Git Bash 跑 hook，收件匣的 hook 與 `inbox` 指令都走 `bin/inbox` 這支 sh 腳本。沒裝 Git Bash 的話 hook 不會執行，答案就不會自動送回 agent（用 GitHub 安裝這個 plugin 本來就需要 git）。
 - **需要一個真的能執行的 Python**。`bin/inbox` 依序試 `python3`、`python`、`py -3`。Windows 的 `python3` 常是 Microsoft Store 的捷徑，存在但不能執行，所以腳本會先試跑再決定用哪一個。
-- **在 PowerShell 或 cmd 裡**自己下指令時用 `bin\inbox.cmd`，它呼叫的是 `python`。
+- **在 PowerShell 或 cmd 裡**自己下指令時用 `bin\inbox.cmd`。它先試 `python`，不能執行時改用 `py -3`（從 python.org 安裝卻沒勾「加入 PATH」時，只有 `py` 啟動器能用）。
 - **預設埠 7799 可能綁不到**。Hyper-V、WSL、Docker 會保留一段埠範圍，落在裡面的埠沒人在用也綁不到，`server.log` 會寫出原因。用 `netsh interface ipv4 show excludedportrange protocol=tcp` 查，再到 `config.json` 換一個 `port`。
 - **沒有 600／700 這種檔案權限**。`~/.claude-inbox`（也就是 `C:\Users\你\.claude-inbox`）的保護靠使用者資料夾本身的存取控制。
 - **背景服務是沒有視窗的獨立行程**，關掉終端機不會把它一起關掉；用 `inbox stop` 停。
