@@ -342,6 +342,21 @@ class EntryPoints(Base):
         self.assertIn('問題標題', listed.stdout.decode('utf-8'))
 
 
+class Ordering(Base):
+    def test_items_come_back_in_the_order_they_were_posted_even_within_one_second(self):
+        titles = ['第 %d 則' % i for i in range(1, 7)]
+        frozen = datetime(2026, 12, 1, 21, 0, 0).astimezone()  # 全部擠在同一秒
+        with mock.patch.object(inbox, 'datetime') as fake:
+            fake.now.return_value = frozen
+            fake.fromisoformat = datetime.fromisoformat
+            for i, title in enumerate(titles):
+                with redirect_stdout(io.StringIO()):
+                    inbox.main(['report' if i % 2 else 'ask', '--title', title])
+                time.sleep(0.01)
+        self.assertEqual([q['title'] for q in inbox.load_questions()], titles)
+        self.assertEqual([q['title'] for q in inbox.build_state()['questions']], titles)
+
+
 class Files(Base):
     def test_replace_retries_only_on_windows_and_cleans_up_when_it_gives_up(self):
         target = inbox.home() / 'config.json'

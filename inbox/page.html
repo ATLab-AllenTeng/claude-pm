@@ -368,6 +368,11 @@
               String(d.getMinutes()).padStart(2, "0");
       }
 
+      // 只比出題時間；同一秒的幾則維持伺服器給的先後（伺服器照實際寫入順序排好了，sort 是穩定的）
+      function byCreated(a, b) {
+        return (a.created || "").localeCompare(b.created || "");
+      }
+
       function isReport(q) {
         return q.kind === "report";
       }
@@ -477,10 +482,11 @@
       function render() {
         // 完成摘要自成一區：不算在待答題數裡，讀完就刪，也不進「已回答」和「已收起」
         const asks = STATE.questions.filter((q) => !isReport(q));
-        const open = asks.filter(isOpen).reverse();
-        const reports = openReports().reverse();
-        const answered = asks.filter((q) => !q.closed && q.answers.length).reverse();
-        const closed = asks.filter((q) => q.closed).reverse();
+        // 待處理的各區照時間順序，舊的在上、新的在下；已收起是歷史紀錄，最近的放最上面
+        const open = asks.filter(isOpen).sort(byCreated);
+        const reports = openReports().sort(byCreated);
+        const answered = asks.filter((q) => !q.closed && q.answers.length).sort(byCreated);
+        const closed = asks.filter((q) => q.closed).sort(byCreated).reverse();
         $("count").innerHTML = "待你回 <b>" + open.length + "</b> 題";
         let html =
           "<h2>待你回答</h2>" +
