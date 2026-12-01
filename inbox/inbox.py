@@ -330,13 +330,18 @@ def takeover_seconds():
 # ---------- 題目與事件 ----------
 
 def load_questions():
-    items = []
-    for path in sorted((home() / 'questions').glob('*.json')):
+    """所有題目與摘要，照放進收件匣的先後排序。
+
+    題號裡的時間只到秒，同一秒放進來的幾則光看題號分不出先後；題目檔寫入後就不再改，
+    所以用檔案的修改時間排，題號只在時間完全相同時當備援。
+    """
+    found = []
+    for path in (home() / 'questions').glob('*.json'):
         try:
-            items.append(json.loads(path.read_text(encoding='utf-8')))
+            found.append((path.stat().st_mtime_ns, path.name, json.loads(path.read_text(encoding='utf-8'))))
         except (OSError, ValueError):
             continue
-    return items
+    return [item for _, _, item in sorted(found, key=lambda t: (t[0], t[1]))]
 
 
 def events_path():
