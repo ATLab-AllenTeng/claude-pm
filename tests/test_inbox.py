@@ -1011,5 +1011,55 @@ class Reports(Base):
         self.assertEqual([q['id'] for q in inbox.load_questions()], [qid])  # 題目留著等 agent 收，摘要刪掉
 
 
+class Replies(Base):
+    start = Server.start
+    req = Server.req
+    TOK = {'X-Inbox-Token': 'tok'}
+
+    def reply(self, title='收件匣重開機會不會不見？', body='不會，資料存在磁碟上。'):
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['reply', '--title', title, '--body', body])
+        return out.getvalue().split('已放進收件匣：')[1].split()[0]
+
+    def test_reply_is_its_own_kind_and_listed_as_unread(self):
+        aid = self.reply()
+        q = inbox.load_questions()[0]
+        self.assertEqual((q['kind'], q['options'], q['session']), ('reply', [], 'sess-1'))
+        self.assertTrue(aid.startswith('a-'))
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['list'])
+        self.assertIn('回覆，未讀', out.getvalue())
+
+    def test_dismiss_deletes_reply_and_tells_agent_nothing(self):
+        aid = self.reply()
+        port = self.start(token='tok')
+        code, body = self.req(port, '/api/dismiss', {'ids': [aid]}, headers=self.TOK)
+        self.assertEqual((code, json.loads(body)), (200, {'removed': 1}))
+        self.assertEqual(inbox.load_questions(), [])
+        self.assertEqual(inbox.take('sess-1', str(self.project)), [])
+
+    def test_follow_up_reaches_agent_then_reply_is_gone(self):
+        aid = self.reply('tab 可以分頁嗎？')
+        port = self.start(token='tok')
+        follow = {'answers': [{'question_id': aid, 'text': '手機上也能滑嗎？'}]}
+        self.assertEqual(self.req(port, '/api/answer', follow, headers=self.TOK)[0], 200)
+        self.assertEqual(self.req(port, '/api/answer', follow, headers=self.TOK)[0], 400)  # 不能送第二次
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['list'])
+        self.assertEqual(out.getvalue(), '')  # 已經從使用者的畫面消失
+        text = inbox.format_answers(inbox.take('sess-1', str(self.project)))
+        self.assertIn('你對使用者提問的回覆：tab 可以分頁嗎？', text)
+        self.assertIn('追問：手機上也能滑嗎？', text)
+        self.assertIn('不用再收', text)
+        self.assertEqual(inbox.load_questions(), [])
+        self.assertEqual([e for e in inbox.read_events() if e.get('question_id') == aid], [])
+
+    def test_reply_follow_up_needs_text_and_has_no_options(self):
+        aid = self.reply()
+        port = self.start(token='tok')
+        for bad in ({'question_id': aid}, {'question_id': aid, 'text': '  '}, {'question_id': aid, 'choice': 'A', 'text': 'x'}):
+            self.assertEqual(self.req(port, '/api/answer', {'answers': [bad]}, headers=self.TOK)[0], 400, bad)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -458,6 +458,13 @@ def deliverable(session_id, cwd, events=None, project=None):
     return out
 
 
+READ_ONLY_KINDS = ('report', 'reply')  # 給使用者讀的：讀完就刪，有寫意見才送回 agent
+
+
+def is_read_only(q):
+    return q.get('kind') in READ_ONLY_KINDS
+
+
 def format_answers(pairs):
     lines = ['收件匣：使用者回覆了 %d 則。' % len(pairs)]
     for q, a in pairs:
@@ -465,6 +472,10 @@ def format_answers(pairs):
         if q.get('kind') == 'report':
             lines.append('【%s】完成摘要：%s' % (q['id'], q['title']))
             lines.append('使用者看完這則摘要，有意見：' + a.get('text', ''))
+            continue
+        if q.get('kind') == 'reply':
+            lines.append('【%s】你對使用者提問的回覆：%s' % (q['id'], q['title']))
+            lines.append('使用者看完回覆，追問：' + a.get('text', ''))
             continue
         lines.append('【%s】%s' % (q['id'], q['title']))
         if a.get('choice') == 'ack':
@@ -474,10 +485,10 @@ def format_answers(pairs):
         if a.get('text'):
             lines.append('補充：' + a['text'])
     lines.append('')
-    if any(q.get('kind') != 'report' for q, _ in pairs):
+    if not all(is_read_only(q) for q, _ in pairs):
         lines.append('照回覆繼續做；這件處理完可跑 inbox close <題號> 把它收起來。')
     else:
-        lines.append('照意見處理；摘要本身已經從使用者的畫面刪掉，不用再收。')
+        lines.append('照意見或追問處理；那幾則已經從使用者的畫面刪掉，不用再收。')
     return '\n'.join(lines)
 
 
@@ -500,7 +511,7 @@ def take(session_id, cwd, emit=None, project=None):
         log.append([{'event_id': str(uuid.uuid4()), 'kind': 'delivered', 'ref': a['event_id'],
                      'session': session_id, 'at': now_iso()} for _, a in pairs])
         # 完成摘要讀完就不留：意見已經交給 agent，這則摘要連同紀錄一起刪掉
-        remove_questions(log, {q['id'] for q, _ in pairs if q.get('kind') == 'report'})
+        remove_questions(log, {q['id'] for q, _ in pairs if is_read_only(q)})
     return pairs
 
 
@@ -595,8 +606,8 @@ def validate_dismissal(payload, questions):
         q = questions.get(qid)
         if not q:
             continue
-        if q.get('kind') != 'report':
-            raise ValueError('只有完成摘要可以直接刪除；題目要回答，或由 agent 收起')
+        if not is_read_only(q):
+            raise ValueError('只有完成摘要和回覆可以直接刪除；題目要回答，或由 agent 收起')
         found.append(qid)
     return found
 
@@ -622,11 +633,11 @@ def validate_answers(payload, questions):
         if not isinstance(choice, str) or not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ValueError('欄位格式不對')
         labels = {o['key']: o['label'] for o in q.get('options', [])}
-        if q.get('kind') == 'report':
+        if is_read_only(q):
             if choice not in ('', 'ack'):
-                raise ValueError('完成摘要沒有選項可以選')
+                raise ValueError('完成摘要和回覆沒有選項可以選')
             if not text.strip():
-                raise ValueError('沒有意見的摘要直接刪除就好，不用送出')
+                raise ValueError('沒有意見或追問的話直接刪除就好，不用送出')
             choice = 'ack'
         elif q.get('kind') == 'info':
             if choice not in ('', 'ack'):
@@ -748,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
                 events = validate_answers(payload, questions)
                 # 對完成摘要的意見一送出就把摘要收起：使用者這邊算讀完了，剩下的是把意見交給 agent
                 closing = [{'event_id': str(uuid.uuid4()), 'kind': 'closed', 'question_id': e['question_id'],
-                            'at': e['at']} for e in events if questions[e['question_id']].get('kind') == 'report']
+                            'at': e['at']} for e in events if is_read_only(questions[e['question_id']])]
                 log.append(events + closing)
         except ValueError as exc:
             return self.send_text(400, str(exc))
@@ -889,10 +900,15 @@ def cmd_report(args):
     post('report', args)
 
 
+def cmd_reply(args):
+    """把對使用者提問的回答也放一份進收件匣：他讀完按刪除就不見了；有追問才會送回來。"""
+    post('reply', args)
+
+
 def post(kind, args, options=(), deadline=''):
     body = Path(args.body_file).read_text(encoding='utf-8') if args.body_file else (args.body or '')
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    prefix = 'r' if kind == 'report' else 'q'
+    prefix = {'report': 'r', 'reply': 'a'}.get(kind, 'q')
     q = {'id': '%s-%s-%s' % (prefix, stamp, secrets.token_hex(2)), 'kind': kind,
          'title': args.title, 'body': body, 'options': list(options), 'deadline': deadline,
          'from': args.source or os.path.basename(project_of(os.getcwd())),
@@ -963,6 +979,8 @@ def cmd_list(args):
             continue
         if q.get('kind') == 'report':
             status = '摘要，意見待送' if q['answers'] else '摘要，未讀'
+        elif q.get('kind') == 'reply':
+            status = '回覆，追問待送' if q['answers'] else '回覆，未讀'
         else:
             status = '已收起' if q['closed'] else ('已回答' if q['answers'] else '等回答')
         print('%s  %s  %s  （%s）' % (q['id'], status, q['title'], q['from']))
@@ -1053,6 +1071,12 @@ def main(argv=None):
     p.add_argument('--body-file')
     p.add_argument('--from', dest='source', help='顯示的來源名稱，預設是專案資料夾名')
     p.set_defaults(func=cmd_report)
+    p = sub.add_parser('reply', help='把對使用者提問的回答放一份進收件匣，使用者讀完就刪')
+    p.add_argument('--title', required=True, help='使用者問了什麼，一句話')
+    p.add_argument('--body', help='完整的回答')
+    p.add_argument('--body-file')
+    p.add_argument('--from', dest='source', help='顯示的來源名稱，預設是專案資料夾名')
+    p.set_defaults(func=cmd_reply)
     p = sub.add_parser('take', help='取出這個 session 的新回覆')
     p.set_defaults(func=cmd_take)
     p = sub.add_parser('wait', help='等到有新回覆才結束')
