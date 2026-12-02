@@ -17,6 +17,7 @@
         --fg-3: #959ea8;
         --amber: #f2b33d;
         --teal: #3fd3be;
+        --blue: #7aa7ff;
         --red: #ff6f62;
         --ink: #121417;
         --sans:
@@ -34,16 +35,58 @@
         color: var(--fg);
         font: 15px/1.7 var(--sans);
       }
-      header {
+      .top {
         position: sticky;
         top: 0;
         z-index: 5;
+        background: var(--bg-1);
+        border-bottom: 1px solid var(--line);
+      }
+      header {
         display: flex;
         align-items: center;
         gap: 16px;
-        padding: 14px 20px;
-        background: var(--bg-1);
-        border-bottom: 1px solid var(--line);
+        padding: 14px 20px 6px;
+      }
+      nav.tabs {
+        display: flex;
+        gap: 4px;
+        padding: 0 14px;
+        overflow-x: auto;
+        white-space: nowrap;
+        scrollbar-width: none;
+      }
+      nav.tabs button {
+        flex: none;
+        border: none;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        background: none;
+        color: var(--fg-2);
+        padding: 8px 10px;
+        font: inherit;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      nav.tabs button[aria-selected="true"] {
+        color: var(--fg);
+        border-bottom-color: var(--amber);
+      }
+      nav.tabs .badge {
+        display: inline-block;
+        min-width: 20px;
+        margin-left: 6px;
+        padding: 0 6px;
+        border-radius: 10px;
+        background: var(--bg-2);
+        color: var(--fg-2);
+        font-size: 12px;
+        line-height: 20px;
+        text-align: center;
+      }
+      nav.tabs .badge.hot {
+        background: var(--amber);
+        color: var(--ink);
       }
       header h1 {
         margin: 0;
@@ -115,14 +158,17 @@
       .card.report {
         border-left: 3px solid var(--teal);
       }
+      .tag.reply {
+        color: var(--blue);
+      }
+      .card.reply {
+        border-left: 3px solid var(--blue);
+      }
       .section-row {
         display: flex;
         align-items: center;
         gap: 12px;
         margin: 28px 0 10px;
-      }
-      .section-row h2 {
-        margin: 0;
       }
       .card h3 {
         margin: 6px 0 8px;
@@ -265,12 +311,6 @@
         background: var(--bg-1);
         border-top: 1px solid var(--line);
       }
-      details.history summary {
-        cursor: pointer;
-        color: var(--fg-3);
-        font-size: 14px;
-        margin: 28px 0 10px;
-      }
       @media (max-width: 640px) {
         header {
           flex-wrap: wrap;
@@ -283,11 +323,14 @@
     </style>
   </head>
   <body>
-    <header>
-      <h1>收件匣</h1>
-      <span class="count" id="count"></span>
-      <span class="updated" id="updated">載入中…</span>
-    </header>
+    <div class="top">
+      <header>
+        <h1>收件匣</h1>
+        <span class="count" id="count"></span>
+        <span class="updated" id="updated">載入中…</span>
+      </header>
+      <nav class="tabs" id="tabs" role="tablist" aria-label="收件匣分類"></nav>
+    </div>
     <main id="main"></main>
     <footer>
       <span class="hint" id="ready"></span>
@@ -298,7 +341,7 @@
       const params = new URLSearchParams(location.search);
       if (params.get("t")) {
         sessionStorage.setItem("inbox-token", params.get("t"));
-        history.replaceState(null, "", location.pathname);
+        history.replaceState(null, "", location.pathname + location.hash);
       }
       const TOKEN = sessionStorage.getItem("inbox-token") || "";
       const HEADERS = {
@@ -377,6 +420,15 @@
         return q.kind === "report";
       }
 
+      function isReply(q) {
+        return q.kind === "reply";
+      }
+
+      // 完成摘要和回覆都是給你讀的：讀完就刪，有寫意見或追問才送回 agent
+      function isReadOnly(q) {
+        return isReport(q) || isReply(q);
+      }
+
       function isOpen(q) {
         return !q.closed && q.answers.length === 0;
       }
@@ -397,6 +449,7 @@
         ];
         if (q.kind === "info") tags.push('<span class="tag info">知會</span>');
         if (isReport(q)) tags.push('<span class="tag report">完成摘要</span>');
+        if (isReply(q)) tags.push('<span class="tag reply">回覆你的問題</span>');
         if (q.deadline)
           tags.push(
             '<span class="tag due">期限：' + esc(q.deadline) + "</span>",
@@ -405,6 +458,7 @@
           '<article class="card' +
           (open ? "" : " done") +
           (isReport(q) ? " report" : "") +
+          (isReply(q) ? " reply" : "") +
           '" data-id="' +
           esc(q.id) +
           '">' +
@@ -416,9 +470,12 @@
           '<div class="body">' +
           renderBody(q.body) +
           "</div>";
-        if (open && isReport(q)) {
+        if (open && isReadOnly(q)) {
+          const hint = isReply(q)
+            ? "還想追問可以寫在這裡（選填）。有寫的話會先送回給 agent，再刪除這則回覆"
+            : "有意見可以寫在這裡（選填）。有寫的話會先送回給 agent，再刪除這則摘要";
           html +=
-            '<textarea data-text placeholder="有意見可以寫在這裡（選填）。有寫的話會先送回給 agent，再刪除這則摘要">' +
+            '<textarea data-text placeholder="' + hint + '">' +
             esc(d.text || "") +
             "</textarea>" +
             '<div class="row"><button data-dismiss>已讀，刪除</button></div>';
@@ -479,51 +536,85 @@
         return html + "</article>";
       }
 
+      // 分頁：一頁一類。目前在哪一頁記在網址的 # 後面，重新整理、分享連結都會停在同一頁
+      const TABS = [
+        { key: "ask", label: "待你回答" },
+        { key: "reply", label: "回覆你的問題" },
+        { key: "report", label: "完成摘要" },
+        { key: "answered", label: "已回答" },
+        { key: "closed", label: "已收起" },
+      ];
+      const EMPTY = {
+        ask: "目前沒有要你回答的事。",
+        reply: "沒有未讀的回覆。",
+        report: "沒有未讀的完成摘要。",
+        answered: "沒有等 agent 處理的回答。",
+        closed: "沒有已收起的題目。",
+      };
+      let currentTab = TABS.some((t) => "#" + t.key === location.hash)
+        ? location.hash.slice(1)
+        : "ask";
+
+      function sections() {
+        const asks = STATE.questions.filter((q) => !isReadOnly(q));
+        // 待處理的各頁照時間順序，舊的在上、新的在下；已收起是歷史紀錄，最近的放最上面
+        return {
+          ask: asks.filter(isOpen).sort(byCreated),
+          reply: openOf(isReply).sort(byCreated),
+          report: openOf(isReport).sort(byCreated),
+          answered: asks.filter((q) => !q.closed && q.answers.length).sort(byCreated),
+          closed: asks.filter((q) => q.closed).sort(byCreated).reverse(),
+        };
+      }
+
       function render() {
-        // 完成摘要自成一區：不算在待答題數裡，讀完就刪，也不進「已回答」和「已收起」
-        const asks = STATE.questions.filter((q) => !isReport(q));
-        // 待處理的各區照時間順序，舊的在上、新的在下；已收起是歷史紀錄，最近的放最上面
-        const open = asks.filter(isOpen).sort(byCreated);
-        const reports = openReports().sort(byCreated);
-        const answered = asks.filter((q) => !q.closed && q.answers.length).sort(byCreated);
-        const closed = asks.filter((q) => q.closed).sort(byCreated).reverse();
-        $("count").innerHTML = "待你回 <b>" + open.length + "</b> 題";
-        let html =
-          "<h2>待你回答</h2>" +
-          (open.length
-            ? open.map(cardHtml).join("")
-            : '<div class="empty">目前沒有要你回答的事。</div>');
-        if (reports.length)
+        const s = sections();
+        $("count").innerHTML = "待你回 <b>" + s.ask.length + "</b> 題";
+        // 前三頁是要你處理的，有東西就把數字標亮
+        const hot = { ask: true, reply: true, report: true };
+        $("tabs").innerHTML = TABS.map(
+          (t) =>
+            '<button role="tab" data-tab="' +
+            t.key +
+            '" aria-selected="' +
+            (t.key === currentTab) +
+            '">' +
+            t.label +
+            '<span class="badge' +
+            (hot[t.key] && s[t.key].length ? " hot" : "") +
+            '">' +
+            s[t.key].length +
+            "</span></button>",
+        ).join("");
+        const items = s[currentTab];
+        let html = "";
+        if ((currentTab === "reply" || currentTab === "report") && items.length > 1)
           html +=
-            '<div class="section-row"><h2>完成摘要（' +
-            reports.length +
-            " 則）</h2>" +
-            (reports.length > 1
-              ? "<button data-dismiss-all>全部已讀，刪除</button>"
-              : "") +
-            "</div>" +
-            reports.map(cardHtml).join("");
-        if (answered.length)
-          html +=
-            "<h2>已回答、等 agent 處理</h2>" + answered.map(cardHtml).join("");
-        if (closed.length)
-          html +=
-            '<details class="history"><summary>已收起 ' +
-            closed.length +
-            " 題</summary>" +
-            closed.map(cardHtml).join("") +
-            "</details>";
+            '<div class="section-row"><button data-dismiss-all="' +
+            currentTab +
+            '">全部已讀，刪除</button></div>';
+        html += items.length
+          ? items.map(cardHtml).join("")
+          : '<div class="empty">' + EMPTY[currentTab] + "</div>";
         $("main").innerHTML = html;
         updateFooter();
       }
 
-      function openReports() {
-        return STATE.questions.filter((q) => isReport(q) && isOpen(q));
+      function selectTab(key) {
+        if (key === currentTab) return;
+        currentTab = key;
+        history.replaceState(null, "", location.pathname + "#" + key);
+        render();
+        window.scrollTo(0, 0);
+      }
+
+      function openOf(test) {
+        return STATE.questions.filter((q) => test(q) && isOpen(q));
       }
 
       function readyToSend() {
         return STATE.questions.filter(
-          (q) => isOpen(q) && q.kind !== "info" && !isReport(q) && ready(q),
+          (q) => isOpen(q) && q.kind !== "info" && !isReadOnly(q) && ready(q),
         );
       }
 
@@ -620,7 +711,7 @@
         return res.ok ? "" : "送出失敗：" + (await res.text());
       }
 
-      // 讀完完成摘要：有寫意見的先把意見送回給 agent，沒寫的直接刪掉
+      // 讀完完成摘要或回覆：有寫意見或追問的先送回給 agent，沒寫的直接刪掉
       async function finishReports(ids) {
         if (sending || !ids.length) return;
         sending = true;
@@ -682,8 +773,13 @@
       document.addEventListener("click", (e) => {
         const dismiss = e.target.closest("[data-dismiss]");
         if (dismiss) return finishReports([dismiss.closest(".card").dataset.id]);
-        if (e.target.closest("[data-dismiss-all]"))
-          return finishReports(openReports().map((q) => q.id));
+        const tab = e.target.closest("[data-tab]");
+        if (tab) return selectTab(tab.dataset.tab);
+        const all = e.target.closest("[data-dismiss-all]");
+        if (all)
+          return finishReports(
+            openOf(all.dataset.dismissAll === "reply" ? isReply : isReport).map((q) => q.id),
+          );
         const btn = e.target.closest("[data-send]");
         if (btn) {
           const id = btn.closest(".card").dataset.id;
