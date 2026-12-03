@@ -130,13 +130,9 @@ def is_loopback(host):
         return False
 
 
-def public_origin(config):
-    """config 的 public_url 整理成 (origin, host)，例如 ('https://pc.tail1234.ts.net', 'pc.tail1234.ts.net')。
-
-    public_url 是「你在別台裝置上實際打開的網址」：前面有 Tailscale Serve 這類代理把它轉到本機的服務。
-    服務本身照樣只聽本機，這個設定只是讓它多認這一個網址。沒設、或格式不對，回 None。
-    """
-    raw = config.get('public_url')
+def parse_public_url(raw):
+    """一個對外網址整理成 (origin, host)，例如 ('https://pc.tail1234.ts.net', 'pc.tail1234.ts.net')。
+    只收「協定＋主機＋埠」；格式不對回 None。"""
     if not raw or not isinstance(raw, str):
         return None
     try:
@@ -148,10 +144,38 @@ def public_origin(config):
     if parts.scheme not in ('http', 'https') or not host or ':' in host:
         return None
     if parts.username or parts.password or parts.query or parts.fragment or parts.path not in ('', '/'):
-        return None  # 只收「協定＋主機＋埠」，帶路徑或帳密的不是我們能服務的網址
+        return None  # 帶路徑或帳密的不是我們能服務的網址
     default = 443 if parts.scheme == 'https' else 80
     netloc = host if port in (None, default) else '%s:%d' % (host, port)  # 瀏覽器送的 Host 不帶預設埠
     return '%s://%s' % (parts.scheme, netloc), netloc
+
+
+def public_url_entries(config):
+    """config 的 public_url 原樣攤成清單：可以寫一個字串，也可以寫成字串的清單。"""
+    raw = config.get('public_url')
+    if raw is None or raw == '' or raw == []:
+        return []
+    return list(raw) if isinstance(raw, list) else [raw]
+
+
+def public_origins(config):
+    """public_url 裡看得懂的網址，照寫的順序、去掉重複，每個是 (origin, host)。
+
+    public_url 是「你在別台裝置上實際打開的網址」：前面有 Tailscale Serve、Cloudflare Tunnel 這類代理
+    把它轉到本機的服務。服務本身照樣只聽本機，這個設定只是讓它多認這幾個網址。
+    """
+    found = []
+    for raw in public_url_entries(config):
+        parsed = parse_public_url(raw)
+        if parsed and parsed not in found:
+            found.append(parsed)
+    return found
+
+
+def public_origin(config):
+    """排第一個的對外網址，agent 出題時給使用者的就是它。沒有就回 None。"""
+    found = public_origins(config)
+    return found[0] if found else None
 
 
 def is_private_address(host):
@@ -173,12 +197,13 @@ def exposure_warning(config):
     host = str(config.get('host', ''))
     if not is_private_address(host):
         notes.append(plain % ('開在', host))
-    public = public_origin(config)
-    if config.get('public_url') and not public:
-        notes.append('注意：config.json 的 public_url 看不懂，已忽略。'
-                     '請寫成「https://主機名稱」這種形式，不要帶路徑。')
-    elif public and public[0].startswith('http://') and not is_private_address(public[1].rsplit(':', 1)[0]):
-        notes.append(plain % ('的 public_url 是', public[0]))
+    for raw in public_url_entries(config):
+        public = parse_public_url(raw)
+        if not public:
+            notes.append('注意：config.json 的 public_url 看不懂這個：%s，已忽略。'
+                         '請寫成「https://主機名稱」這種形式，不要帶路徑。' % json.dumps(raw, ensure_ascii=False))
+        elif public[0].startswith('http://') and not is_private_address(public[1].rsplit(':', 1)[0]):
+            notes.append(plain % ('的 public_url 是', public[0]))
     return '\n'.join(notes)
 
 
@@ -252,9 +277,10 @@ def page_url(config):
 
 
 def print_urls(config):
-    public = public_origin(config)
-    if public:
-        print('外部：' + page_url(config))
+    publics = public_origins(config)
+    if publics:
+        for origin, _ in publics:
+            print('外部：' + with_token(origin + '/', config))
         print('本機：' + local_page_url(config))
     else:
         print(page_url(config))
@@ -670,12 +696,10 @@ class Handler(BaseHTTPRequestHandler):
         return hosts
 
     def allowed_hosts(self):
-        public = public_origin(self.config)
-        return self.local_hosts() | ({public[1]} if public else set())
+        return self.local_hosts() | {host for _, host in public_origins(self.config)}
 
     def allowed_origins(self):
-        public = public_origin(self.config)
-        return {'http://' + h for h in self.local_hosts()} | ({public[0]} if public else set())
+        return {'http://' + h for h in self.local_hosts()} | {origin for origin, _ in public_origins(self.config)}
 
     def check(self, api):
         # Host 與 Origin 各自對白名單：前面有代理時，Host 可能是對外的名稱，也可能被代理改成本機位址
