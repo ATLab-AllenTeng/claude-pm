@@ -266,12 +266,12 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 
 想從不能裝 Tailscale 的電腦（例如公司電腦）打開時用這個。[Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/setup/secure-private-apps/private-web-app) 從你的機器主動連出去，不用開防火牆的埠；Cloudflare Access 擋在前面，先用 email 一次性驗證碼確認是你，才放行到收件匣。之後仍然要 token，等於兩道門。
 
-需要：一個 Cloudflare 帳號、一個 DNS 託管在 Cloudflare 的網域。Zero Trust 的免費方案可以用（50 人以下）。
+需要：一個 Cloudflare 帳號、一個 DNS 託管在 Cloudflare 的網域，再開通 Zero Trust 選免費方案（50 人以下免費；開通時仍要填付款資料，但不會收費）。
 
 1. 到 Cloudflare One 後台，選 **Get Started** → 「Set up secure access to private apps from any browser」的 **Get started** → 「Connect a private web application」的 **Continue**。
 2. 應用程式填：主機 `localhost`、協定 `HTTP`、埠 `7799`（換成你 `config.json` 裡的 `port`）。
 3. 選網域、填子網域，例如 `inbox.你的網域`。
-4. 存取政策**只填你自己的 email**。登入時 Cloudflare 會寄驗證碼到這個信箱。
+4. 存取政策**只填你自己的 email**。登入時 Cloudflare 會寄驗證碼到這個信箱。登入頁沒有「寄驗證碼」的選項時，到 **Integrations** → **Identity providers** 加一個 **One-time PIN**：新建的組織預設只有「用 Cloudflare 帳號登入」。
 5. 建一條 tunnel，作業系統選 Windows，用**系統管理員身分**開命令提示字元，貼上後台給的指令。它會把 `cloudflared` 裝成服務，重開機後自己起來。
 6. 把新網址加進 `~/.claude-inbox/config.json` 的 `public_url`，寫成清單。到哪都打得開的放第一個，agent 出題時給的就是它：
 
