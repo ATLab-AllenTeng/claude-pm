@@ -68,7 +68,7 @@ Claude Code 專用的「決定信箱」：agent 要你拍板的事、做完要�
 | **答案自動回去** | 用 Claude Code 的 hook：你送出後，agent 下一輪開始時答案就已經在它的上下文裡，不用你再貼 |
 | **不叫 AI、不上雲** | 只用 Python 標準庫。題目就是 agent 寫的那一份，資料全部放在你自己的電腦 |
 | **預設安全** | 只開在本機，所有操作都要 token；題目文字一律當純文字顯示，不會被執行 |
-| **手機、遠端也能回** | 搭配 Tailscale Serve，手機或別台電腦用 HTTPS 就能開，服務本身不對外（見下方進階說明） |
+| **手機、遠端也能回** | 搭配 Tailscale Serve 或 Cloudflare Tunnel，手機或別台電腦用 HTTPS 就能開，服務本身不對外（見下方進階說明） |
 | **三個平台都能跑** | macOS、Linux、原生 Windows（不需要 WSL），每次改動都在三個平台上跑測試 |
 | **問了有紀錄** | 你在對話裡問 agent 的問題，回答也會放一份進收件匣的「回覆你的問題」頁，不怕被洗掉；想追問寫一句就會送回去 |
 | **做完有摘要** | agent 做完一件事可以放一則「完成摘要」，在收件匣裡自成一區。你讀完按刪除就不見了，有意見寫一句就會送回給它 |
@@ -178,7 +178,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | **完成摘要** | `inbox report`：做完的結果自成一區，讀完即刪，有意見會送回 agent |
 | **回覆你的問題** | `inbox reply`：你在對話裡問的問題，回答也放一份進收件匣，讀完即刪，追問會送回 agent |
 | **分頁** | 網頁分成待你回答、回覆你的問題、完成摘要、已回答、已收起五頁，分頁上有數字 |
-| **遠端也能看** | `public_url` 設定搭配 Tailscale Serve，用 HTTPS 從手機或別台電腦開 |
+| **遠端也能看** | `public_url` 設定搭配 Tailscale Serve 或 Cloudflare Tunnel，用 HTTPS 從手機或別台電腦開；可以同時設好幾個網址 |
 | **答案不會送丟** | 成功交給 agent 才標成已送達；用 `SessionEnd` 判斷對話結束，閒置的對話不會被別的對話搶走答案 |
 | **總PM 遠端也能派工** | 開不了獨立對話時改用子代理；每條線結束發一則完成摘要 |
 | **自己收拾** | 收起超過 30 天的題目自動清掉；背景服務閒置 12 小時自己結束；`inbox stop` 不會誤殺別的程式 |
@@ -218,14 +218,14 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `host` | `127.0.0.1` | 服務聽在哪個位址。只支援 IPv4 |
 | `port` | `7799` | 服務的埠 |
 | `token` | 自動產生 | 開網頁和呼叫 API 都要帶。想換就刪掉這一行，下次會重新產生 |
-| `public_url` | 沒有 | 你在別台裝置上實際打開的網址（例如 Tailscale Serve 給的），見「從手機或別台電腦看」 |
+| `public_url` | 沒有 | 你在別台裝置上實際打開的網址（例如 Tailscale Serve 給的）。好幾個就寫成清單，排第一個的是 agent 出題時給你的網址。見「從手機或別台電腦看」 |
 | `idle_hours` | `12` | 沒有待回答的題目與未讀摘要、又這麼久沒人連進來，服務自己結束。`0` 是不自動結束 |
 | `takeover_hours` | `24` | 出題的對話沒正常結束、又這麼久沒動靜，同專案的其他對話才接手它的答案。`0` 是只認結束通知 |
 | `keep_days` | `30` | 收起的題目留幾天。`0` 是不自動清 |
 
 ### 從手機或別台電腦看
 
-預設只開在本機。人不在那台機器前面時（遠端操作、用手機），有兩種做法。
+預設只開在本機。人不在那台機器前面時（遠端操作、用手機），有三種做法。裝了 Tailscale 的裝置用 Tailscale Serve，沒裝的電腦用 Cloudflare Tunnel，這兩個可以同時開；第三種是讓服務直接聽網路位址。
 
 #### 建議：Tailscale Serve
 
@@ -261,6 +261,33 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 - **收件匣服務閒置會自己結束**（見下方 `idle_hours`），那時「外部」網址會顯示錯誤頁，到 agent 下次出題才恢復。想讓它一直開著就設 `"idle_hours": 0`。
 - **443 已經被你別的 Serve 佔用**時，改用別的埠：`tailscale serve --bg --https=8443 7799`，`public_url` 也要帶上 `:8443`。不能用子路徑（`--set-path`），收件匣的網頁只能放在網址的根。
 - `public_url` 只收「協定＋主機＋埠」，不要帶路徑。寫錯時 `inbox url` 會提醒並忽略它。
+
+#### 沒裝 Tailscale 的電腦：Cloudflare Tunnel + Access
+
+想從不能裝 Tailscale 的電腦（例如公司電腦）打開時用這個。[Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/setup/secure-private-apps/private-web-app) 從你的機器主動連出去，不用開防火牆的埠；Cloudflare Access 擋在前面，先用 email 一次性驗證碼確認是你，才放行到收件匣。之後仍然要 token，等於兩道門。
+
+需要：一個 Cloudflare 帳號、一個 DNS 託管在 Cloudflare 的網域。Zero Trust 的免費方案可以用（50 人以下）。
+
+1. 到 Cloudflare One 後台，選 **Get Started** → 「Set up secure access to private apps from any browser」的 **Get started** → 「Connect a private web application」的 **Continue**。
+2. 應用程式填：主機 `localhost`、協定 `HTTP`、埠 `7799`（換成你 `config.json` 裡的 `port`）。
+3. 選網域、填子網域，例如 `inbox.你的網域`。
+4. 存取政策**只填你自己的 email**。登入時 Cloudflare 會寄驗證碼到這個信箱。
+5. 建一條 tunnel，作業系統選 Windows，用**系統管理員身分**開命令提示字元，貼上後台給的指令。它會把 `cloudflared` 裝成服務，重開機後自己起來。
+6. 把新網址加進 `~/.claude-inbox/config.json` 的 `public_url`，寫成清單。到哪都打得開的放第一個，agent 出題時給的就是它：
+
+   ```json
+   { "port": 7799, "public_url": ["https://inbox.你的網域", "https://機器名.tailnet名.ts.net"] }
+   ```
+
+7. `inbox stop` 再 `inbox start`，會印出每個外部網址。
+
+要知道的事：
+
+- **Access 是這條路的重點**。網址在網際網路上誰都連得到，擋人的是 Access 的登入；拿掉 Access，就只剩 token 一道防線。不要改用不需要帳號的 `trycloudflare.com` 臨時網址，它沒有 Access。
+- **Cloudflare 看得到內容**。HTTPS 在 Cloudflare 那裡解開，再經 tunnel 送進來。Tailscale Serve 沒有這個中間人。
+- **登入會過期**。過期後網頁會提示重新整理、重新登入；沒送出的答案留在瀏覽器裡，不會不見。
+- **收件匣服務閒置結束時**，外部網址會顯示 Cloudflare 的錯誤頁，到 agent 下次出題才恢復。
+- **不用時**到 Cloudflare 後台刪掉那條 tunnel，或在機器上用系統管理員身分跑 `cloudflared service uninstall`，再把網址從 `public_url` 拿掉。
 
 #### 另一種：直接綁到網路位址
 
