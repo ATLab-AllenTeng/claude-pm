@@ -626,16 +626,8 @@
 
       async function load() {
         try {
-          const res = await fetch("/api/state", {
-            headers: HEADERS,
-            cache: "no-store",
-          });
-          if (!res.ok)
-            throw new Error(
-              res.status === 401
-                ? "網址少了 token，請用 inbox url 印出的完整網址"
-                : "讀取失敗（" + res.status + "）",
-            );
+          const res = await call("/api/state");
+          if (!res.ok) throw new Error(await problem(res, "讀取失敗"));
           const text = await res.text();
           $("updated").textContent =
             "更新於 " +
@@ -658,6 +650,35 @@
         }
       }
 
+      // 前面有 Cloudflare Access 這類登入閘道時，登入過期後請求會被導去登入頁：
+      // 不跟著轉址（跟了只會撞上跨網域限制、看不出原因），改成提示重新整理
+      const RELOGIN = "登入過期了，請重新整理頁面再登入一次。沒送出的答案還在。";
+
+      async function call(path, options) {
+        try {
+          return await fetch(path, {
+            headers: HEADERS,
+            cache: "no-store",
+            redirect: "manual",
+            ...options,
+          });
+        } catch (e) {
+          throw new Error(
+            "連不上服務。若是從外部網址開的，也可能是登入過期，重新整理頁面試試。",
+          );
+        }
+      }
+
+      async function problem(res, what) {
+        if (res.type === "opaqueredirect") return RELOGIN;
+        const text = res.status ? await res.text() : "";
+        if (res.status === 401)
+          return text === "需要 token"
+            ? "網址少了 token，請用 inbox url 印出的完整網址"
+            : RELOGIN;
+        return what + "（" + res.status + "）" + (text ? "：" + text : "");
+      }
+
       async function send(ids) {
         if (sending || !ids.length) return;
         sending = true;
@@ -674,13 +695,12 @@
         $("err").textContent = "";
         let failure = "";
         try {
-          const res = await fetch("/api/answer", {
+          const res = await call("/api/answer", {
             method: "POST",
-            headers: HEADERS,
             body: JSON.stringify({ answers }),
           });
           if (res.ok) ids.forEach((id) => localStorage.removeItem(draftKey(id)));
-          else failure = "送出失敗：" + (await res.text());
+          else failure = await problem(res, "送出失敗");
         } catch (e) {
           failure = "送出失敗：" + e.message;
         }
@@ -703,12 +723,11 @@
       }
 
       async function post(path, body) {
-        const res = await fetch(path, {
+        const res = await call(path, {
           method: "POST",
-          headers: HEADERS,
           body: JSON.stringify(body),
         });
-        return res.ok ? "" : "送出失敗：" + (await res.text());
+        return res.ok ? "" : await problem(res, "送出失敗");
       }
 
       // 讀完完成摘要或回覆：有寫意見或追問的先送回給 agent，沒寫的直接刪掉
