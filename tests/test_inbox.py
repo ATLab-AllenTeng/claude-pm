@@ -698,6 +698,44 @@ class Server(Base):
             self.assertEqual(self.req(port, '/api/state', headers=headers)[0], 403, headers)
         self.assertEqual(self.req(port, '/api/state', headers={'Host': 'pc.tail1234.ts.net'})[0], 401)  # 仍然要 token
 
+    def test_public_url_can_list_several_addresses(self):
+        config = {'public_url': ['https://inbox.example.com', 'https://pc.tail1234.ts.net/',
+                                 'nonsense', 'https://INBOX.example.com', 7]}
+        self.assertEqual(inbox.public_origins(config),
+                         [('https://inbox.example.com', 'inbox.example.com'),
+                          ('https://pc.tail1234.ts.net', 'pc.tail1234.ts.net')])  # 照順序、去重複、略過看不懂的
+        self.assertEqual(inbox.public_origin(config), ('https://inbox.example.com', 'inbox.example.com'))
+        self.assertEqual(inbox.public_origins({'public_url': []}), [])
+        self.assertIsNone(inbox.public_origin({'public_url': ['nonsense']}))
+        warning = inbox.exposure_warning(dict(config, host='127.0.0.1'))
+        self.assertEqual(len(warning.splitlines()), 2)  # 兩個看不懂的各提醒一次
+        self.assertIn('"nonsense"', warning)
+
+    def test_every_listed_public_url_is_accepted(self):
+        port = self.start(token='tok', public_url=['https://inbox.example.com', 'https://pc.tail1234.ts.net'])
+        tok = {'X-Inbox-Token': 'tok'}
+        for host in ('inbox.example.com', 'pc.tail1234.ts.net'):
+            headers = dict(tok, Host=host, Origin='https://' + host)
+            self.assertEqual(self.req(port, '/api/state', headers=headers)[0], 200, host)
+        # 一個網址的主機名配另一個網址的 Origin 也行：兩個都是自己人
+        mixed = dict(tok, Host='localhost:%d' % port, Origin='https://inbox.example.com')
+        self.assertEqual(self.req(port, '/api/state', headers=mixed)[0], 200)
+        for headers in (dict(tok, Host='evil.example.com'), dict(tok, Origin='https://evil.example.com')):
+            self.assertEqual(self.req(port, '/api/state', headers=headers)[0], 403, headers)
+
+    def test_urls_printed_for_several_public_urls(self):
+        path = inbox.home() / 'config.json'
+        path.write_text(json.dumps({'port': 7811, 'token': 'tok',
+                                    'public_url': ['https://inbox.example.com', 'https://pc.tail1234.ts.net']}))
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['url'])
+        self.assertEqual(out.getvalue().splitlines(), ['外部：https://inbox.example.com/?t=tok',
+                                                       '外部：https://pc.tail1234.ts.net/?t=tok',
+                                                       '本機：http://localhost:7811/?t=tok'])
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['ask', '--title', 't'])
+        self.assertIn('網址：https://inbox.example.com/?t=tok', out.getvalue())  # 出題時給排第一個
+
     def test_public_host_is_refused_when_not_configured(self):
         port = self.start(token='tok')
         self.assertEqual(self.req(port, '/api/state', headers={'X-Inbox-Token': 'tok', 'Host': 'pc.tail1234.ts.net'})[0], 403)
