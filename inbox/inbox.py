@@ -105,7 +105,11 @@ def read_config(path):
     config = {'host': '127.0.0.1', 'port': DEFAULT_PORT, 'token': '', 'idle_hours': 12,
               'takeover_hours': TAKEOVER_HOURS, 'keep_days': KEEP_DAYS}
     if path.exists():
-        config.update(json.loads(path.read_text(encoding='utf-8')))
+        # utf-8-sig：Windows 的記事本、PowerShell 5 存檔時常在檔頭加 BOM，一般的 utf-8 讀了會出錯
+        try:
+            config.update(json.loads(path.read_text(encoding='utf-8-sig')))
+        except ValueError as exc:
+            sys.exit('%s 不是有效的 JSON（%s）。請修正後再試。' % (path, exc))
     return config
 
 
@@ -930,7 +934,7 @@ def cmd_reply(args):
 
 
 def post(kind, args, options=(), deadline=''):
-    body = Path(args.body_file).read_text(encoding='utf-8') if args.body_file else (args.body or '')
+    body = Path(args.body_file).read_text(encoding='utf-8-sig') if args.body_file else (args.body or '')  # 同上，去掉 BOM
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     prefix = {'report': 'r', 'reply': 'a'}.get(kind, 'q')
     q = {'id': '%s-%s-%s' % (prefix, stamp, secrets.token_hex(2)), 'kind': kind,

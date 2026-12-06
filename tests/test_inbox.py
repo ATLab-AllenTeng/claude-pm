@@ -774,6 +774,25 @@ class Server(Base):
         both = inbox.exposure_warning({'host': '192.168.1.20', 'public_url': 'nonsense'})
         self.assertEqual(len(both.splitlines()), 2)
 
+    def test_config_with_bom_is_read(self):
+        path = inbox.home() / 'config.json'
+        path.write_bytes(b'\xef\xbb\xbf' + json.dumps({'port': 7811, 'token': 'tok'}).encode('utf-8'))
+        config = inbox.load_config()
+        self.assertEqual((config['port'], config['token']), (7811, 'tok'))
+
+    def test_broken_config_gives_a_readable_error(self):
+        path = inbox.home() / 'config.json'
+        path.write_text('{"port": 7811,}', encoding='utf-8')
+        with self.assertRaises(SystemExit) as caught:
+            inbox.load_config()
+        self.assertIn('不是有效的 JSON', str(caught.exception.code))
+
+    def test_body_file_with_bom_is_read(self):
+        body = inbox.home() / 'body.md'
+        body.write_bytes('\ufeff內容'.encode('utf-8'))
+        qid = self.ask('--title', 't', '--body-file', str(body))
+        self.assertEqual({q['id']: q for q in inbox.load_questions()}[qid]['body'], '內容')
+
     def test_token_required_when_configured(self):
         port = self.start(token='secret-token')
         self.assertEqual(self.req(port, '/api/state')[0], 401)
