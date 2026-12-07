@@ -2,7 +2,10 @@
 <html lang="zh-Hant">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, interactive-widget=resizes-content"
+    />
     <title>收件匣</title>
     <style>
       :root {
@@ -252,6 +255,14 @@
       textarea:focus {
         outline: 2px solid var(--teal);
       }
+      /* 手機打字時：鍵盤佔掉大半個畫面，把固定在上下的標題列與送出列讓出來，
+         只留輸入框。離開輸入框就恢復 */
+      body.typing .top {
+        position: static;
+      }
+      body.typing footer {
+        display: none;
+      }
       .row {
         display: flex;
         gap: 10px;
@@ -310,6 +321,12 @@
         padding: 12px 16px;
         background: var(--bg-1);
         border-top: 1px solid var(--line);
+      }
+      @media (pointer: coarse) {
+        /* iOS 的輸入框字小於 16px 時，點下去會自動放大畫面，輸入框常被擠出可見範圍 */
+        textarea {
+          font-size: 16px;
+        }
       }
       @media (max-width: 640px) {
         header {
@@ -775,7 +792,40 @@
         setDraft(card.dataset.id, d);
         updateFooter();
       });
+      // 手機鍵盤彈出時，把正在打字的輸入框捲到鍵盤上方看得到的地方。
+      // iOS 的鍵盤不會縮小版面，只縮小「看得到的範圍」（visualViewport），要自己對位置
+      const TOUCH = window.matchMedia("(pointer: coarse)").matches;
+      const VV = window.visualViewport;
+
+      function editing() {
+        const el = document.activeElement;
+        return el && el.matches("textarea") ? el : null;
+      }
+
+      function keepInView() {
+        const el = editing();
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const top = VV ? VV.offsetTop : 0;
+        const bottom = top + (VV ? VV.height : window.innerHeight);
+        const margin = 12;
+        if (rect.bottom > bottom - margin)
+          window.scrollBy(0, rect.bottom - bottom + margin);
+        else if (rect.top < top + margin)
+          window.scrollBy(0, rect.top - top - margin);
+      }
+
+      document.addEventListener("focusin", () => {
+        if (!TOUCH || !editing()) return;
+        document.body.classList.add("typing");
+        setTimeout(keepInView, 350); // 等鍵盤滑上來
+      });
+      if (VV) VV.addEventListener("resize", () => TOUCH && keepInView());
+
       document.addEventListener("focusout", () => {
+        setTimeout(() => {
+          if (!editing()) document.body.classList.remove("typing");
+        }, 0);
         setTimeout(() => {
           if (
             dirtyWhileEditing &&
