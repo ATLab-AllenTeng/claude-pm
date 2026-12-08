@@ -644,6 +644,27 @@ class Server(Base):
             seen.append(nonce)
         self.assertNotEqual(seen[0], seen[1])  # 每次回應換一個
 
+    def test_page_shows_the_running_version(self):
+        version = json.loads(inbox.PLUGIN_JSON.read_text(encoding='utf-8'))['version']
+        self.assertEqual(inbox.plugin_version(), version)
+        port = self.start()
+        with urllib.request.urlopen('http://127.0.0.1:%d/' % port, timeout=5) as resp:
+            page = resp.read().decode()
+        self.assertIn('<h1>收件匣</h1>', page)
+        self.assertIn('>v%s</span>' % version, page)
+        self.assertNotIn('<!--version-->', page)
+
+    def test_version_missing_is_left_blank(self):
+        with mock.patch.object(inbox, 'PLUGIN_JSON', inbox.home() / 'nope.json'):
+            self.assertEqual(inbox.plugin_version(), '')
+        bad = inbox.home() / 'plugin.json'
+        bad.write_text('{"version": "<b>1</b>"}', encoding='utf-8')
+        with mock.patch.object(inbox, 'PLUGIN_JSON', bad):
+            port = self.start()
+            with urllib.request.urlopen('http://127.0.0.1:%d/' % port, timeout=5) as resp:
+                page = resp.read().decode()
+        self.assertIn('v&lt;b&gt;1&lt;/b&gt;', page)  # 一定跳脫
+
     def test_error_reply_still_arrives_when_request_has_a_body(self):
         port = self.start(token='secret-token')
         body = {'answers': [{'question_id': 'x', 'choice': 'A', 'text': 'y' * 2000}]}

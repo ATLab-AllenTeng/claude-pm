@@ -5,6 +5,7 @@
 """
 import argparse
 import hashlib
+import html
 import ipaddress
 import json
 import os
@@ -31,6 +32,7 @@ IS_WINDOWS = os.name == 'nt'
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / 'page.html'
+PLUGIN_JSON = HERE.parent / '.claude-plugin' / 'plugin.json'
 DEFAULT_PORT = 7799
 MAX_BODY = 64 * 1024
 MAX_TEXT = 4000
@@ -123,6 +125,16 @@ def load_config():
                 config['token'] = secrets.token_urlsafe(24)
                 write_json(path, config)
     return config
+
+
+def plugin_version():
+    """這份程式所屬 plugin 的版本（讀 .claude-plugin/plugin.json），讀不到回空字串。
+    網頁標題旁會顯示它：服務從哪一版啟動，網頁就是哪一版，更新 plugin 後沒重啟一看就知道。"""
+    try:
+        version = json.loads(PLUGIN_JSON.read_text(encoding='utf-8-sig')).get('version')
+    except (OSError, ValueError, AttributeError):
+        return ''
+    return version if isinstance(version, str) else ''
 
 
 def is_loopback(host):
@@ -738,11 +750,12 @@ class Handler(BaseHTTPRequestHandler):
         """送出頁面。CSP 只放行這一次回應帶 nonce 的那段 script，也不准頁面連到外面：
         就算題目文字的跳脫哪天漏了，塞進來的 script 不會跑，資料也送不出去。"""
         nonce = secrets.token_urlsafe(16)
-        html = PAGE.read_text(encoding='utf-8').replace('<script>', '<script nonce="%s">' % nonce, 1)
+        page = PAGE.read_text(encoding='utf-8').replace('<script>', '<script nonce="%s">' % nonce, 1)
+        page = page.replace('<!--version-->', html.escape(plugin_version() and 'v' + plugin_version()), 1)
         csp = "; ".join([
             "default-src 'none'", "script-src 'nonce-%s'" % nonce, "style-src 'unsafe-inline'",
             "connect-src 'self'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"])
-        self.send_text(200, html, 'text/html; charset=utf-8',
+        self.send_text(200, page, 'text/html; charset=utf-8',
                        extra={'Content-Security-Policy': csp, 'X-Frame-Options': 'DENY'})
 
     def do_GET(self):
