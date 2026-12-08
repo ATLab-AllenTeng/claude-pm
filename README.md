@@ -289,6 +289,14 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 - **收件匣服務閒置結束時**，外部網址會顯示 Cloudflare 的錯誤頁，到 agent 下次出題才恢復。
 - **不用時**到 Cloudflare 後台刪掉那條 tunnel，或在機器上用系統管理員身分跑 `cloudflared service uninstall`，再把網址從 `public_url` 拿掉。
 
+#### 加到 iPhone／iPad 主畫面
+
+在 Safari 打開收件匣後，用「分享 → 加入主畫面」就能把它變成一個 App 圖示。
+
+第一次從圖示打開時，會出現「貼上收件匣網址」的畫面。這是因為打開網頁時，token 會從網址列移掉（不留在瀏覽紀錄和截圖裡），加到主畫面時存下的網址就沒有 token；而且主畫面 App 的資料跟 Safari 分開存。把 `inbox url` 印出的完整網址貼上一次，勾著「記在這台裝置」，之後打開就不用再貼。換過 token 時，畫面會再請你貼一次新網址。
+
+在一般瀏覽器裡，「記在這台裝置」預設不勾，token 只留在那個分頁。公用電腦不要勾。
+
 #### 另一種：直接綁到網路位址
 
 不想用 Serve 的話，可以讓服務直接聽某個位址：
