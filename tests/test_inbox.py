@@ -1141,6 +1141,14 @@ class Replies(Base):
 
 
 
+
+class UpdateScriptFile(unittest.TestCase):
+    def test_script_is_ascii_with_crlf(self):
+        # 非 ASCII 字在 cmd 裡常變亂碼；換行必須是 CRLF，cmd 才解析得對
+        data = (Path(__file__).resolve().parent.parent / 'scripts' / 'update-inbox.bat').read_bytes()
+        self.assertTrue(data.isascii())
+        self.assertNotIn(b'\n', data.replace(b'\r\n', b''))
+
 @unittest.skipUnless(os.name == 'nt', '只在 Windows 上跑')
 class UpdateScript(unittest.TestCase):
     """scripts/update-inbox.bat：用假的 claude 與假的各版 inbox.py，確認它挑最新版並依序 stop、start。"""
@@ -1169,7 +1177,7 @@ class UpdateScript(unittest.TestCase):
             self.assertIn('claude plugin update inbox@claude-pm', out)
             self.assertEqual(log.read_text(encoding='utf-8').split('\n')[:2],
                              ['0.7.10 stop', '0.7.10 start'], out)  # 0.7.10 比 0.7.9 新，不是照字母排
-            self.assertNotIn('[錯誤]', out)
+            self.assertNotIn('[ERROR]', out)
 
 if __name__ == '__main__':
     unittest.main()

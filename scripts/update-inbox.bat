@@ -1,16 +1,18 @@
 @echo off
 rem Update the inbox plugin and restart the inbox server with the new version.
+rem Copy it anywhere (e.g. the desktop) and double-click to run.
+rem Keep this file ASCII-only: cmd shows non-ASCII text in .bat files as garbage
+rem on many code pages. Output from claude and inbox.py still shows Chinese fine.
 setlocal EnableExtensions
 chcp 65001 >nul
-rem 更新收件匣 plugin 並用新版重啟收件匣服務。可以複製到桌面或任何地方，雙擊執行即可。
 
 where claude >nul 2>&1
 if errorlevel 1 (
-  echo [錯誤] 找不到 claude 指令。請確認 Claude Code CLI 已安裝並在 PATH 裡。
+  echo [ERROR] "claude" not found. Make sure the Claude Code CLI is installed and on PATH.
   goto :end
 )
 
-rem Python：優先用 py -3，沒有再用 python
+rem Python: prefer "py -3", fall back to "python"
 where py >nul 2>&1
 if errorlevel 1 (
   set "PY=python"
@@ -19,44 +21,44 @@ if errorlevel 1 (
 )
 
 echo.
-echo === 1/4 更新 marketplace ===
+echo === 1/4 Update marketplace ===
 call claude plugin marketplace update claude-pm
 if errorlevel 1 goto :failed
 
 echo.
-echo === 2/4 更新 plugin ===
+echo === 2/4 Update plugin ===
 call claude plugin update inbox@claude-pm
 if errorlevel 1 goto :failed
 
 echo.
-echo === 3/4 找出最新版本 ===
+echo === 3/4 Find newest version ===
 set "CACHE=%USERPROFILE%\.claude\plugins\cache\claude-pm\inbox"
 set "INBOX="
 for /f "usebackq delims=" %%d in (`powershell -NoProfile -Command "Get-ChildItem -LiteralPath $env:CACHE -Directory | Where-Object { $_.Name -as [version] } | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty FullName"`) do set "INBOX=%%d\inbox\inbox.py"
 if not defined INBOX (
-  echo [錯誤] 在 %CACHE% 找不到任何版本。
+  echo [ERROR] No version found in %CACHE%
   goto :end
 )
 if not exist "%INBOX%" (
-  echo [錯誤] 找不到 %INBOX%
+  echo [ERROR] Missing %INBOX%
   goto :end
 )
-echo 使用 %INBOX%
+echo Using %INBOX%
 
 echo.
-echo === 4/4 重啟收件匣服務 ===
+echo === 4/4 Restart inbox server ===
 %PY% "%INBOX%" stop
 %PY% "%INBOX%" start
 if errorlevel 1 goto :failed
 
 echo.
-echo 完成。網頁重新整理後，標題旁的版本號應該是新版。
-echo 正在跑的 Claude 對話請各執行一次 /reload-plugins。
+echo Done. Reload the inbox page; the version next to the title should be the new one.
+echo In each running Claude session, run /reload-plugins once.
 goto :end
 
 :failed
 echo.
-echo [錯誤] 上一步失敗，請把上面的訊息貼給 Claude。
+echo [ERROR] The step above failed. Paste the messages above to Claude.
 
 :end
 echo.
