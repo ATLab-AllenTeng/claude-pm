@@ -96,6 +96,14 @@
         margin: 0;
         font-size: 18px;
       }
+      .ver {
+        color: var(--fg-3);
+        font: 12px var(--mono);
+        margin-left: -8px;
+      }
+      .ver:empty {
+        display: none;
+      }
       .count {
         color: var(--fg-2);
         font-size: 14px;
@@ -358,6 +366,7 @@
     <div class="top">
       <header>
         <h1>收件匣</h1>
+        <span class="ver" title="收件匣服務目前跑的版本"><!--version--></span>
         <span class="count" id="count"></span>
         <span class="updated" id="updated">載入中…</span>
       </header>
