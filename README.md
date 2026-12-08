@@ -324,6 +324,8 @@ Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Ma
 
 更新 plugin 不會重啟已經在跑的收件匣服務。更新後跑一次 `inbox stop`，下次出題會用新程式自動再啟動。
 
+**Windows 一鍵更新**：把 [`scripts/update-inbox.bat`](scripts/update-inbox.bat) 存到桌面，雙擊執行。它會依序做四件事：更新 marketplace、更新 plugin、找出快取裡最新的版本、用新版 stop 再 start 收件匣服務。最後印出網址，視窗停著讓你看結果。做完後，正在跑的 Claude 對話各執行一次 `/reload-plugins`。
+
 ### 資料放哪
 
 `~/.claude-inbox/`（可用環境變數 `CLAUDE_INBOX_HOME` 改）：
