@@ -7,6 +7,7 @@
       content="width=device-width, initial-scale=1, interactive-widget=resizes-content"
     />
     <title>收件匣</title>
+    <meta name="apple-mobile-web-app-title" content="收件匣" />
     <style>
       :root {
         --bg-0: #101215;
@@ -293,6 +294,15 @@
         color: var(--fg-3);
         font-size: 13px;
       }
+      body.need-token footer {
+        display: none;
+      }
+      .remember {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        margin-top: 10px;
+      }
       .err {
         color: var(--red);
         font-size: 13px;
@@ -355,12 +365,43 @@
       <span class="err" id="err" role="alert"></span>
     </footer>
     <script>
+      // token 從網址拿下來後就從網址列移掉（不留在瀏覽紀錄、截圖裡），存在這個分頁。
+      // 加到主畫面的捷徑存的是移掉 token 後的網址，而且跟 Safari 分開存資料，
+      // 所以捷徑裡第一次要貼一次網址；捷徑（standalone）或使用者勾選時，記在這台裝置
+      const TOKEN_KEY = "inbox-token";
+      const STANDALONE =
+        window.matchMedia("(display-mode: standalone)").matches ||
+        navigator.standalone === true;
+
+      function stored(area) {
+        try {
+          return area.getItem(TOKEN_KEY) || "";
+        } catch (e) {
+          return "";
+        }
+      }
+
+      function saveToken(token, remember) {
+        try {
+          sessionStorage.setItem(TOKEN_KEY, token);
+          if (remember) localStorage.setItem(TOKEN_KEY, token);
+        } catch (e) {}
+      }
+
+      function forgetToken() {
+        try {
+          sessionStorage.removeItem(TOKEN_KEY);
+          localStorage.removeItem(TOKEN_KEY);
+        } catch (e) {}
+      }
+
       const params = new URLSearchParams(location.search);
       if (params.get("t")) {
-        sessionStorage.setItem("inbox-token", params.get("t"));
+        saveToken(params.get("t"), STANDALONE || !!stored(localStorage));
         history.replaceState(null, "", location.pathname + location.hash);
       }
-      const TOKEN = sessionStorage.getItem("inbox-token") || "";
+      const TOKEN = stored(sessionStorage) || stored(localStorage);
+      let needToken = !TOKEN;
       const HEADERS = {
         "Content-Type": "application/json",
         "X-Inbox-Token": TOKEN,
@@ -641,7 +682,56 @@
         $("send-all").disabled = n === 0;
       }
 
+      // 沒有 token（或 token 已經換掉）時，在頁面上請使用者貼一次網址
+      function showTokenForm(note) {
+        needToken = true;
+        document.body.classList.add("need-token");
+        $("updated").textContent = "需要 token";
+        $("tabs").innerHTML = "";
+        $("main").innerHTML =
+          '<section class="card"><h3>貼上收件匣網址</h3>' +
+          '<p class="hint">' +
+          (note ||
+            "這個視窗還沒有 token。從主畫面捷徑打開時，資料跟 Safari 分開存，第一次要貼一次。") +
+          "</p>" +
+          '<textarea id="token-input" placeholder="inbox url 印出的完整網址，或只貼 token"></textarea>' +
+          '<label class="hint remember"><input type="checkbox" id="token-remember"' +
+          (STANDALONE ? " checked" : "") +
+          " /> 記在這台裝置，下次不用再貼（公用電腦不要勾）</label>" +
+          '<div class="row"><button class="primary" id="token-save">開啟</button>' +
+          '<span class="err" id="token-err"></span></div></section>';
+      }
+
+      function tokenFrom(input) {
+        const text = input.trim();
+        const m = text.match(/[?&]t=([^&#\s]+)/);
+        if (m) return decodeURIComponent(m[1]);
+        return /^[A-Za-z0-9_-]{8,}$/.test(text) ? text : "";
+      }
+
+      async function submitToken() {
+        const token = tokenFrom($("token-input").value);
+        if (!token) {
+          $("token-err").textContent = "看不出 token：請貼 inbox url 印出的整行網址";
+          return;
+        }
+        try {
+          const res = await fetch("/api/state", {
+            headers: { "X-Inbox-Token": token },
+            cache: "no-store",
+            redirect: "manual",
+          });
+          if (res.status === 401 && (await res.text()) === "需要 token") {
+            $("token-err").textContent = "token 不對，請貼最新印出的網址";
+            return;
+          }
+        } catch (e) {} // 連不上就先存起來，重新載入後會顯示原因
+        saveToken(token, $("token-remember").checked);
+        location.reload();
+      }
+
       async function load() {
+        if (needToken) return;
         try {
           const res = await call("/api/state");
           if (!res.ok) throw new Error(await problem(res, "讀取失敗"));
@@ -662,6 +752,7 @@
           }
           render();
         } catch (e) {
+          if (needToken) return; // 已改成顯示貼網址的表單
           $("updated").textContent = "連不上服務";
           $("err").textContent = e.message;
         }
@@ -689,10 +780,16 @@
       async function problem(res, what) {
         if (res.type === "opaqueredirect") return RELOGIN;
         const text = res.status ? await res.text() : "";
-        if (res.status === 401)
-          return text === "需要 token"
-            ? "網址少了 token，請用 inbox url 印出的完整網址"
-            : RELOGIN;
+        if (res.status === 401) {
+          if (text !== "需要 token") return RELOGIN;
+          forgetToken(); // 換過 token 了：記著的舊 token 沒用了
+          showTokenForm(
+            TOKEN
+              ? "token 已經換過了，請貼上新的收件匣網址。"
+              : "網址少了 token，請貼上 inbox url 印出的完整網址。",
+          );
+          return "需要 token";
+        }
         return what + "（" + res.status + "）" + (text ? "：" + text : "");
       }
 
@@ -864,7 +961,11 @@
         send(readyToSend().map((q) => q.id));
       });
 
-      load();
+      document.addEventListener("click", (e) => {
+        if (e.target.id === "token-save") submitToken();
+      });
+      if (needToken) showTokenForm();
+      else load();
       setInterval(load, 5000);
     </script>
   </body>
