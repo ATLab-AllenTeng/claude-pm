@@ -420,8 +420,14 @@
         "Content-Type": "application/json",
         "X-Inbox-Token": TOKEN,
       };
-      let STATE = { questions: [] };
+      let STATE = { questions: [], closed_count: 0 };
       let lastJson = "";
+      // 已收起的題目不跟著輪詢，點開「已收起」分頁才拿（最近的 100 題）
+      let CLOSED = null;
+      let closedJson = "";
+      // 上次拿到的版本（ETag）：輪詢時帶回去，沒變的話服務只回 304、不傳內容
+      let stateEtag = "";
+      let closedEtag = "";
       let dirtyWhileEditing = false;
       let sending = false;
 
@@ -635,7 +641,7 @@
           reply: openOf(isReply).sort(byCreated),
           report: openOf(isReport).sort(byCreated),
           answered: asks.filter((q) => !q.closed && q.answers.length).sort(byCreated),
-          closed: asks.filter((q) => q.closed).sort(byCreated).reverse(),
+          closed: CLOSED ? CLOSED.questions : [], // 服務已排好：最近收起的在前
         };
       }
 
@@ -655,7 +661,7 @@
             '<span class="badge' +
             (hot[t.key] && s[t.key].length ? " hot" : "") +
             '">' +
-            s[t.key].length +
+            (t.key === "closed" ? STATE.closed_count || 0 : s[t.key].length) +
             "</span></button>",
         ).join("");
         const items = s[currentTab];
@@ -665,9 +671,18 @@
             '<div class="section-row"><button data-dismiss-all="' +
             currentTab +
             '">全部已讀，刪除</button></div>';
-        html += items.length
-          ? items.map(cardHtml).join("")
-          : '<div class="empty">' + EMPTY[currentTab] + "</div>";
+        if (currentTab === "closed" && !CLOSED)
+          html += '<div class="empty">載入中…</div>';
+        else if (items.length) {
+          html += items.map(cardHtml).join("");
+          if (currentTab === "closed" && CLOSED.closed_count > items.length)
+            html +=
+              '<div class="empty">只列最近 ' +
+              items.length +
+              " 題，共 " +
+              CLOSED.closed_count +
+              " 題。</div>";
+        } else html += '<div class="empty">' + EMPTY[currentTab] + "</div>";
         $("main").innerHTML = html;
         updateFooter();
       }
@@ -678,6 +693,7 @@
         history.replaceState(null, "", location.pathname + "#" + key);
         render();
         window.scrollTo(0, 0);
+        if (key === "closed") loadClosed();
       }
 
       function openOf(test) {
@@ -744,32 +760,103 @@
         location.reload();
       }
 
-      async function load() {
+      // 輪詢：上一次回來才排下一次（不會疊在一起）；網路慢或失敗就拉長間隔，
+      // 最長 1 分鐘；網頁切到背景就停，回到前景馬上更新一次
+      const BASE_DELAY = 5000;
+      const MAX_DELAY = 60000;
+      const SLOW = 3000; // 一次輪詢超過這麼久就算網路慢
+      let delay = BASE_DELAY;
+      let timer = 0;
+      let inflight = null;
+
+      function load() {
+        if (!inflight) inflight = fetchState().finally(() => (inflight = null));
+        return inflight;
+      }
+
+      async function poll() {
+        clearTimeout(timer);
+        const started = Date.now();
+        const ok = await load();
+        const took = Date.now() - started;
+        delay = ok && took < SLOW ? BASE_DELAY : Math.min(delay * 2, MAX_DELAY);
+        showUpdated(ok);
+        if (!needToken && !document.hidden) timer = setTimeout(poll, delay);
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        clearTimeout(timer);
+        if (!document.hidden && !needToken) {
+          delay = BASE_DELAY;
+          poll();
+        }
+      });
+
+      let lastOk = 0;
+      function showUpdated(ok) {
         if (needToken) return;
+        if (ok) lastOk = Date.now();
+        const slow = delay > BASE_DELAY ? " · 網路慢，每 " + delay / 1000 + " 秒更新" : "";
+        if (ok)
+          $("updated").textContent =
+            "更新於 " + new Date(lastOk).toLocaleTimeString("zh-TW", { hour12: false }) + slow;
+        else if (lastOk) $("updated").textContent = "更新失敗，稍後重試" + slow;
+      }
+
+      // 拿最新狀態；成功回 true。內容沒變時服務回 304，什麼都不用做
+      async function fetchState() {
+        if (needToken) return false;
         try {
-          const res = await call("/api/state");
+          const res = await call("/api/state", { etag: stateEtag });
+          if (res.status === 304) {
+            $("err").textContent = "";
+            if (currentTab === "closed") loadClosed();
+            return true;
+          }
           if (!res.ok) throw new Error(await problem(res, "讀取失敗"));
           const text = await res.text();
-          $("updated").textContent =
-            "更新於 " +
-            new Date().toLocaleTimeString("zh-TW", { hour12: false });
+          stateEtag = res.headers.get("ETag") || "";
           $("err").textContent = "";
-          if (text === lastJson) return;
+          if (currentTab === "closed") loadClosed();
+          if (text === lastJson) return true;
           lastJson = text;
           STATE = JSON.parse(text);
-          if (
-            document.activeElement &&
-            document.activeElement.matches("textarea")
-          ) {
-            dirtyWhileEditing = true;
-            return;
-          }
-          render();
+          renderUnlessEditing();
+          return true;
         } catch (e) {
-          if (needToken) return; // 已改成顯示貼網址的表單
-          $("updated").textContent = "連不上服務";
+          if (needToken) return false; // 已改成顯示貼網址的表單
+          if (!lastOk) $("updated").textContent = "連不上服務";
           $("err").textContent = e.message;
+          return false;
         }
+      }
+
+      let closedLoading = false;
+      async function loadClosed() {
+        if (closedLoading || needToken) return;
+        closedLoading = true;
+        try {
+          const res = await call("/api/closed", { etag: closedEtag });
+          if (res.status === 304 || !res.ok) return;
+          const text = await res.text();
+          closedEtag = res.headers.get("ETag") || "";
+          if (text === closedJson) return;
+          closedJson = text;
+          CLOSED = JSON.parse(text);
+          if (currentTab === "closed") renderUnlessEditing();
+        } catch (e) {
+          // 拿不到就留著上一份，下次輪詢再試
+        } finally {
+          closedLoading = false;
+        }
+      }
+
+      function renderUnlessEditing() {
+        if (document.activeElement && document.activeElement.matches("textarea")) {
+          dirtyWhileEditing = true;
+          return;
+        }
+        render();
       }
 
       // 前面有 Cloudflare Access 這類登入閘道時，登入過期後請求會被導去登入頁：
@@ -777,17 +864,27 @@
       const RELOGIN = "登入過期了，請重新整理頁面再登入一次。沒送出的答案還在。";
 
       async function call(path, options) {
+        const { etag, ...rest } = options || {};
+        const headers = etag ? { ...HEADERS, "If-None-Match": etag } : HEADERS;
+        // 網路很慢時別讓請求一直掛著：30 秒沒回就放棄，下次輪詢再來
+        const abort = new AbortController();
+        const giveUp = setTimeout(() => abort.abort(), 30000);
         try {
           return await fetch(path, {
-            headers: HEADERS,
+            headers,
             cache: "no-store",
             redirect: "manual",
-            ...options,
+            signal: abort.signal,
+            ...rest,
           });
         } catch (e) {
           throw new Error(
-            "連不上服務。若是從外部網址開的，也可能是登入過期，重新整理頁面試試。",
+            abort.signal.aborted
+              ? "等了 30 秒沒有回應，網路可能很慢，會自動再試。"
+              : "連不上服務。若是從外部網址開的，也可能是登入過期，重新整理頁面試試。",
           );
+        } finally {
+          clearTimeout(giveUp);
         }
       }
 
@@ -843,7 +940,10 @@
 
       async function settle(failure) {
         sending = false;
+        await inflight; // 送出前就發出的那次輪詢拿到的是舊的，等它結束再拿一次新的
         lastJson = "";
+        stateEtag = "";
+        closedEtag = "";
         await load();
         setBusy(false);
         updateFooter();
@@ -988,8 +1088,10 @@
         if (e.target.id === "token-save") submitToken();
       });
       if (needToken) showTokenForm();
-      else load();
-      setInterval(load, 5000);
+      else {
+        poll();
+        if (currentTab === "closed") loadClosed();
+      }
     </script>
   </body>
 </html>
