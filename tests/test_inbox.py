@@ -1,4 +1,5 @@
 """收件匣單元測試：python3 -m unittest discover tests"""
+import gzip
 import io
 import json
 import os
@@ -578,6 +579,65 @@ class Server(Base):
         state = json.loads(self.req(port, '/api/state')[1])
         self.assertEqual(state['questions'][0]['answers'][0]['choice'], 'A')
 
+    def raw(self, port, path, headers=None):
+        """拿原始回應（不解壓縮），回 (狀態, 標頭, 內容 bytes)。"""
+        r = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path), headers=headers or {})
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def test_polling_state_leaves_closed_questions_out(self):
+        open_id = self.ask('--title', '還沒答', '--option', 'A=甲')
+        closed_ids = [self.ask('--title', '收起 %d' % i, '--option', 'A=甲') for i in range(3)]
+        with redirect_stdout(io.StringIO()):
+            inbox.main(['close'] + closed_ids)
+        port = self.start()
+        state = json.loads(self.req(port, '/api/state')[1])
+        self.assertEqual([q['id'] for q in state['questions']], [open_id])
+        self.assertEqual(state['closed_count'], 3)
+        closed = json.loads(self.req(port, '/api/closed')[1])
+        self.assertEqual([q['id'] for q in closed['questions']], closed_ids[::-1])  # 最近的在前
+        self.assertEqual(closed['closed_count'], 3)
+        limited = json.loads(self.req(port, '/api/closed?limit=2')[1])
+        self.assertEqual(([q['id'] for q in limited['questions']], limited['closed_count']),
+                         (closed_ids[:0:-1], 3))
+        for bad in ('?limit=x', '?limit=-5'):
+            self.assertEqual(self.req(port, '/api/closed' + bad)[0], 200, bad)
+        self.assertEqual(self.req(port, '/api/closed', headers={'Host': 'evil.example'})[0], 403)
+
+    def test_unchanged_state_answers_304(self):
+        qid = self.ask('--title', 't', '--option', 'A=甲')
+        port = self.start()
+        code, headers, body = self.raw(port, '/api/state')
+        etag = headers['ETag']
+        self.assertTrue(etag.startswith('W/"'))
+        code, headers, body = self.raw(port, '/api/state', {'If-None-Match': etag})
+        self.assertEqual((code, body, headers['ETag']), (304, b'', etag))
+        # 代理（例如 Cloudflare）可能把強弱改掉、或列好幾個：都要認得
+        for header in (etag[2:], 'W/"other", ' + etag, '*'):
+            self.assertEqual(self.raw(port, '/api/state', {'If-None-Match': header})[0], 304, header)
+        self.assertEqual(self.raw(port, '/api/state', {'If-None-Match': 'W/"other"'})[0], 200)
+        self.req(port, '/api/answer', {'answers': [{'question_id': qid, 'choice': 'A'}]})
+        code, headers, body = self.raw(port, '/api/state', {'If-None-Match': etag})
+        self.assertEqual(code, 200)  # 內容變了就給新的
+        self.assertNotEqual(headers['ETag'], etag)
+
+    def test_large_responses_are_gzipped_when_asked(self):
+        for i in range(30):
+            self.ask('--title', '題目 %d' % i, '--body', '說明文字' * 40, '--option', 'A=甲')
+        port = self.start()
+        code, headers, plain = self.raw(port, '/api/state')
+        self.assertIsNone(headers['Content-Encoding'])  # 沒說收 gzip 就給原文
+        code, headers, packed = self.raw(port, '/api/state', {'Accept-Encoding': 'gzip, br'})
+        self.assertEqual((code, headers['Content-Encoding'], headers['Vary']), (200, 'gzip', 'Accept-Encoding'))
+        self.assertEqual(gzip.decompress(packed), plain)
+        self.assertLess(len(packed), len(plain) / 4)
+        self.assertEqual(int(headers['Content-Length']), len(packed))
+        code, headers, page = self.raw(port, '/', {'Accept-Encoding': 'gzip'})
+        self.assertIn('<h1>收件匣</h1>', gzip.decompress(page).decode())
+
     def test_bad_host_origin_and_invalid_answer_rejected(self):
         qid = self.ask('--title', 't', '--option', 'A=甲')
         port = self.start()
@@ -1050,8 +1110,9 @@ class Reports(Base):
         port = self.start(token='tok')
         feedback = {'answers': [{'question_id': rid, 'choice': 'ack', 'text': '欄位順序不對，請照舊版'}]}
         self.assertEqual(self.req(port, '/api/answer', feedback, headers=self.TOK)[0], 200)
-        shown = self.state(port)[rid]
-        self.assertTrue(shown['closed'])  # 使用者這邊算讀完了，畫面上不再出現
+        self.assertNotIn(rid, self.state(port))  # 使用者這邊算讀完了，畫面上不再出現
+        closed = json.loads(self.req(port, '/api/closed', headers=self.TOK)[1])
+        self.assertEqual((closed['questions'], closed['closed_count']), ([], 0))  # 收起的摘要不列在「已收起」
         self.assertEqual(self.req(port, '/api/answer', feedback, headers=self.TOK)[0], 400)  # 不能送第二次
         seen = []
         pairs = inbox.take('sess-1', str(self.project), emit=lambda p: seen.append(inbox.format_answers(p)))

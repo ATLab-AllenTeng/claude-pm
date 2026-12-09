@@ -4,6 +4,7 @@
 只用 Python 標準庫（3.9 以上）。資料放在 $CLAUDE_INBOX_HOME（預設 ~/.claude-inbox）。
 """
 import argparse
+import gzip
 import hashlib
 import html
 import ipaddress
@@ -20,7 +21,7 @@ import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 try:
     import fcntl
@@ -463,6 +464,48 @@ def build_state(events=None):
     return {'questions': items}
 
 
+CLOSED_PAGE = 100  # 「已收起」分頁一次給最近幾題
+
+
+def page_state():
+    """網頁每幾秒輪詢一次的內容：只給還沒收起的題目，收起的只給數量。
+
+    收起的題目會一直累積（預設留 30 天），全部帶著輪詢，資料量會到 MB 級，
+    網路慢時每次都逾時。收起的題目改成點開「已收起」分頁時才另外拿（closed_state）。
+    """
+    items = build_state()['questions']
+    pending = [q for q in items if not q['closed']]
+    # 完成摘要、回覆收起後就等著被刪，「已收起」分頁不列它們，數量也不算
+    closed = sum(1 for q in items if q['closed'] and not is_read_only(q))
+    return {'questions': pending, 'closed_count': closed}
+
+
+def closed_state(limit=CLOSED_PAGE):
+    """「已收起」分頁的內容：最近收起的在前，最多 limit 題，另附總數。"""
+    closed = [q for q in build_state()['questions'] if q['closed'] and not is_read_only(q)]
+    closed.reverse()  # build_state 已照出題時間排好（同一秒的照檔案先後），倒過來就是新的在前
+    return {'questions': closed[:limit], 'closed_count': len(closed)}
+
+
+def etag_of(body):
+    return 'W/"%s"' % hashlib.sha256(body).hexdigest()[:32]
+
+
+def etag_matches(header, etag):
+    """If-None-Match 有沒有對到。比對時不分強弱（W/），也接受用逗號列好幾個：
+    Cloudflare 這類代理壓縮回應時會把 ETag 改成弱的。"""
+    if not header:
+        return False
+    if header.strip() == '*':
+        return True
+    plain = etag[2:] if etag.startswith('W/') else etag
+    for tag in header.split(','):
+        tag = tag.strip()
+        if (tag[2:] if tag.startswith('W/') else tag) == plain:
+            return True
+    return False
+
+
 def asker_gone(q, now, limit):
     """出題的 session 是不是不在了。
 
@@ -734,9 +777,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_text(self, code, text, ctype='text/plain; charset=utf-8', extra=None):
         body = text.encode('utf-8')
+        compress = len(body) > 1024 and 'gzip' in self.headers.get('Accept-Encoding', '').lower()
+        if compress:
+            body = gzip.compress(body, compresslevel=6, mtime=0)  # JSON 與頁面壓縮後只剩幾分之一
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
+        if compress:
+            self.send_header('Content-Encoding', 'gzip')
+        if len(text) > 1024:
+            self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
@@ -745,6 +795,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
         return False
+
+    def send_json(self, data):
+        """送 JSON，帶 ETag。網頁輪詢時把上次的 ETag 放在 If-None-Match 帶回來，
+        內容沒變就只回 304、不帶內容：大部分輪詢幾乎不用傳東西。"""
+        text = json.dumps(data, ensure_ascii=False)
+        etag = etag_of(text.encode('utf-8'))
+        if etag_matches(self.headers.get('If-None-Match'), etag):
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            return
+        self.send_text(200, text, 'application/json; charset=utf-8', extra={'ETag': etag})
 
     def send_page(self):
         """送出頁面。CSP 只放行這一次回應帶 nonce 的那段 script，也不准頁面連到外面：
@@ -764,10 +827,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/':
             if self.check(api=False):
                 self.send_page()
-        elif path == '/api/state':
+        elif path in ('/api/state', '/api/closed'):
             if self.check(api=True):
-                self.send_text(200, json.dumps(build_state(), ensure_ascii=False),
-                               'application/json; charset=utf-8')
+                if path == '/api/state':
+                    state = page_state()
+                else:
+                    query = parse_qs(urlsplit(self.path).query)
+                    try:
+                        limit = max(1, min(int(query.get('limit', [CLOSED_PAGE])[0]), 1000))
+                    except ValueError:
+                        limit = CLOSED_PAGE
+                    state = closed_state(limit)
+                self.send_json(state)
         else:
             self.send_text(404, 'not found')
 
