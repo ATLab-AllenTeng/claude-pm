@@ -1315,6 +1315,301 @@ class Replies(Base):
 
 
 
+def at(*args):
+    """當地時間的 time.time()。勿擾時段照機器的當地時間算，測試也用當地時間組。"""
+    return datetime(*args).timestamp()
+
+
+def item(qid, created, kind='ask', **extra):
+    return dict({'id': qid, 'kind': kind, 'title': '機密案名 ' + qid, 'created':
+                 datetime.fromtimestamp(created).astimezone().isoformat(timespec='seconds'),
+                 'answers': [], 'closed': False}, **extra)
+
+
+class FakeLine:
+    """假的 LINE push API：記下每次請求，照排好的回應一個一個回。"""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def __call__(self, req, timeout=None):
+        self.requests.append({'url': req.full_url, 'headers': {k.lower(): v for k, v in req.header_items()},
+                              'body': json.loads(req.data.decode('utf-8'))})
+        response = self.responses.pop(0) if self.responses else 200
+        if isinstance(response, BaseException):
+            raise response
+        if response != 200:
+            message = response[1] if isinstance(response, tuple) else 'error'
+            code = response[0] if isinstance(response, tuple) else response
+            raise urllib.error.HTTPError(req.full_url, code, 'x', {},
+                                         io.BytesIO(json.dumps({'message': message}).encode('utf-8')))
+        return io.BytesIO(b'{}')
+
+
+LINE_SETTINGS = {'enabled': True, 'url': 'https://pc.tail1234.ts.net', 'wait_minutes': 30,
+                 'quiet_hours': ['23:00', '07:00']}
+
+
+class LineNotifySettings(unittest.TestCase):
+    def test_off_unless_enabled_is_true(self):
+        self.assertFalse(inbox.line_notify_settings({})['enabled'])
+        self.assertFalse(inbox.line_notify_settings({'line_notify': {'enabled': 'yes'}})['enabled'])
+        self.assertTrue(inbox.line_notify_settings({'line_notify': {'enabled': True}})['enabled'])
+
+    def test_defaults(self):
+        s = inbox.line_notify_settings({'line_notify': {'enabled': True}})
+        self.assertEqual(s['wait_seconds'], 30 * 60)
+        self.assertEqual(s['kinds'], ('ask', 'info', 'reply', 'report'))
+        self.assertEqual(s['quiet'], (23 * 60, 7 * 60))
+        self.assertEqual(s['url'], '')
+
+    def test_url_must_be_plain_origin(self):
+        ok = inbox.line_notify_settings({'line_notify': {'url': 'https://pc.tail1234.ts.net/'}})
+        self.assertEqual(ok['url'], 'https://pc.tail1234.ts.net')
+        bad = inbox.line_notify_settings({'line_notify': {'url': 'https://pc.tail1234.ts.net/?t=secret'}})
+        self.assertEqual(bad['url'], '')  # 帶參數（例如 token）的網址不收
+        self.assertTrue(bad['url_invalid'])
+
+    def test_quiet_hours_can_be_turned_off(self):
+        self.assertIsNone(inbox.line_notify_settings({'line_notify': {'quiet_hours': None}})['quiet'])
+        self.assertIsNone(inbox.line_notify_settings({'line_notify': {'quiet_hours': []}})['quiet'])
+        self.assertEqual(inbox.line_notify_settings({'line_notify': {'quiet_hours': ['22:30', '06:00']}})['quiet'],
+                         (22 * 60 + 30, 6 * 60))
+        # 看不懂就用預設，不要因為打錯字就整晚被吵
+        self.assertEqual(inbox.line_notify_settings({'line_notify': {'quiet_hours': ['25:00', 'x']}})['quiet'],
+                         (23 * 60, 7 * 60))
+
+    def test_kinds_filter_and_bad_wait(self):
+        s = inbox.line_notify_settings({'line_notify': {'kinds': ['ask', 'report', 'nope'], 'wait_minutes': 'x'}})
+        self.assertEqual(s['kinds'], ('ask', 'report'))
+        self.assertEqual(s['wait_seconds'], 30 * 60)
+
+    def test_quiet_hours_span_midnight(self):
+        quiet = (23 * 60, 7 * 60)
+        self.assertTrue(inbox.in_quiet_hours(datetime(2026, 12, 14, 23, 0), quiet))
+        self.assertTrue(inbox.in_quiet_hours(datetime(2026, 12, 14, 3, 0), quiet))
+        self.assertTrue(inbox.in_quiet_hours(datetime(2026, 12, 14, 6, 59), quiet))
+        self.assertFalse(inbox.in_quiet_hours(datetime(2026, 12, 14, 7, 0), quiet))
+        self.assertFalse(inbox.in_quiet_hours(datetime(2026, 12, 14, 22, 59), quiet))
+        self.assertTrue(inbox.in_quiet_hours(datetime(2026, 12, 14, 13, 0), (12 * 60, 14 * 60)))
+        self.assertFalse(inbox.in_quiet_hours(datetime(2026, 12, 14, 3, 0), None))
+
+
+class LineNotifyTiming(unittest.TestCase):
+    settings = inbox.line_notify_settings({'line_notify': LINE_SETTINGS})
+
+    def test_newest_item_restarts_the_clock(self):
+        # 9:12 放一則，原本 9:42 發；9:37 又放一則，延到 10:07，兩則一起發
+        items = [item('q1', at(2026, 12, 14, 9, 12)), item('q2', at(2026, 12, 14, 9, 37))]
+        self.assertEqual(inbox.due_batch(items[:1], set(), at(2026, 12, 14, 9, 42), self.settings)[0]['id'], 'q1')
+        self.assertEqual(inbox.due_batch(items, set(), at(2026, 12, 14, 9, 42), self.settings), [])
+        self.assertEqual(inbox.due_batch(items, set(), at(2026, 12, 14, 10, 6), self.settings), [])
+        batch = inbox.due_batch(items, set(), at(2026, 12, 14, 10, 7), self.settings)
+        self.assertEqual([q['id'] for q in batch], ['q1', 'q2'])
+
+    def test_responded_and_notified_items_are_left_out(self):
+        t = at(2026, 12, 14, 9, 0)
+        items = [item('q1', t, answers=[{'choice': 'A'}]), item('q2', t, closed=True),
+                 item('q3', t), item('r1', t, kind='report'), item('a1', t, kind='reply'), item('i1', t, kind='info')]
+        batch = inbox.due_batch(items, {'q3'}, at(2026, 12, 14, 10, 0), self.settings)
+        self.assertEqual(sorted(q['id'] for q in batch), ['a1', 'i1', 'r1'])
+
+    def test_notified_items_do_not_restart_the_clock(self):
+        # 9:00 那則已經通知過了；9:50 放的新的從 9:50 算，不被舊的影響
+        items = [item('q1', at(2026, 12, 14, 9, 0)), item('q2', at(2026, 12, 14, 9, 50))]
+        self.assertEqual(inbox.due_batch(items, {'q1'}, at(2026, 12, 14, 10, 10), self.settings), [])
+        batch = inbox.due_batch(items, {'q1'}, at(2026, 12, 14, 10, 20), self.settings)
+        self.assertEqual([q['id'] for q in batch], ['q2'])
+
+    def test_kinds_not_listed_are_ignored(self):
+        settings = inbox.line_notify_settings({'line_notify': dict(LINE_SETTINGS, kinds=['ask'])})
+        items = [item('r1', at(2026, 12, 14, 9, 0), kind='report')]
+        self.assertEqual(inbox.due_batch(items, set(), at(2026, 12, 14, 12, 0), settings), [])
+
+    def test_quiet_hours_hold_until_seven(self):
+        items = [item('q1', at(2026, 12, 14, 22, 50)), item('q2', at(2026, 12, 15, 1, 0))]
+        self.assertEqual(inbox.due_batch(items, set(), at(2026, 12, 14, 23, 20), self.settings), [])
+        self.assertEqual(inbox.due_batch(items, set(), at(2026, 12, 15, 6, 59), self.settings), [])
+        batch = inbox.due_batch(items, set(), at(2026, 12, 15, 7, 0), self.settings)
+        self.assertEqual([q['id'] for q in batch], ['q1', 'q2'])
+
+    def test_text_has_counts_and_link_but_no_titles(self):
+        now = at(2026, 12, 14, 11, 5)
+        batch = [item('q1', at(2026, 12, 14, 10, 32)), item('i1', at(2026, 12, 14, 10, 33), kind='info'),
+                 item('r1', at(2026, 12, 14, 10, 34), kind='report')]
+        text = inbox.notify_text(batch, self.settings, now)
+        self.assertEqual(text, '收件匣：待回答 2 題、完成摘要 1 則（最早一則 10:32 放入，已超過 30 分鐘）\n'
+                               'https://pc.tail1234.ts.net/?openExternalBrowser=1')
+        self.assertNotIn('機密案名', text)
+
+    def test_text_shows_date_for_older_items_and_no_link_without_url(self):
+        settings = inbox.line_notify_settings({'line_notify': {'enabled': True}})
+        text = inbox.notify_text([item('a1', at(2026, 12, 14, 22, 50), kind='reply')], settings,
+                                 at(2026, 12, 15, 7, 0))
+        self.assertEqual(text, '收件匣：回覆你的問題 1 則（最早一則 12/14 22:50 放入，已超過 30 分鐘）')
+
+
+class LineNotifier(Base):
+    """服務裡的通知流程：用假的 LINE API 跑。"""
+
+    def setUp(self):
+        super().setUp()
+        self.secret = 'SECRET-CHANNEL-TOKEN'
+        self.write_secret()
+        self.logs = []
+        self.settings = inbox.line_notify_settings({'line_notify': LINE_SETTINGS})
+        self.items = [item('q1', at(2026, 12, 14, 9, 12)), item('r1', at(2026, 12, 14, 9, 37), kind='report')]
+        self.due = at(2026, 12, 14, 10, 7)
+
+    def write_secret(self, token=None):
+        inbox.write_json(inbox.line_secret_path(),
+                         {'channel_access_token': token or self.secret, 'user_id': 'U1234'})
+
+    def notifier(self, fake):
+        return inbox.LineNotifier(self.settings, opener=fake, log=self.logs.append)
+
+    def state(self):
+        return json.loads(inbox.notify_state_path().read_text(encoding='utf-8'))
+
+    def test_sends_once_with_count_only(self):
+        fake = FakeLine(200)
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(self.due, self.items), 2)
+        self.assertEqual(len(fake.requests), 1)
+        req = fake.requests[0]
+        self.assertEqual(req['url'], 'https://api.line.me/v2/bot/message/push')
+        self.assertEqual(req['headers']['authorization'], 'Bearer ' + self.secret)
+        self.assertTrue(req['headers']['x-line-retry-key'])
+        self.assertEqual(req['body']['to'], 'U1234')
+        text = req['body']['messages'][0]['text']
+        self.assertIn('待回答 1 題、完成摘要 1 則', text)
+        self.assertNotIn('機密案名', text)
+        self.assertEqual(self.state()['notified'], ['q1', 'r1'])
+        # 同一批不會再發
+        self.assertEqual(n.tick(self.due + 3600, self.items), 0)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertNotIn(self.secret, ' '.join(self.logs))
+        self.assertNotIn(self.secret, inbox.notify_state_path().read_text(encoding='utf-8'))
+
+    def test_waits_for_newest_item(self):
+        fake = FakeLine()
+        self.assertEqual(self.notifier(fake).tick(at(2026, 12, 14, 10, 0), self.items), 0)
+        self.assertEqual(fake.requests, [])
+
+    def test_disabled_or_missing_secret_sends_nothing(self):
+        fake = FakeLine()
+        off = inbox.LineNotifier(inbox.line_notify_settings({}), opener=fake, log=self.logs.append)
+        self.assertEqual(off.tick(self.due, self.items), 0)
+        inbox.line_secret_path().unlink()
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(self.due, self.items), 0)
+        self.assertEqual(n.tick(self.due + 30, self.items), 0)
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(len(self.logs), 1)  # 缺 line.json 只記一次
+
+    def test_network_error_retries_with_same_key(self):
+        fake = FakeLine(urllib.error.URLError('down'), urllib.error.URLError('down'), 200)
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(self.due, self.items), 0)
+        self.assertEqual(n.tick(self.due + 30, self.items), 0)
+        # 重試期間又進來一則：這次照舊送原本那批，新的那則留給下一批
+        later = self.items + [item('q9', self.due + 40)]
+        self.assertEqual(n.tick(self.due + 60, later), 2)
+        keys = {r['headers']['x-line-retry-key'] for r in fake.requests}
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(len({r['body']['messages'][0]['text'] for r in fake.requests}), 1)
+        self.assertEqual(self.state()['notified'], ['q1', 'r1'])
+        self.assertIsNone(self.state()['pending'])
+        self.assertEqual(len([m for m in self.logs if '沒送出' in m]), 1)
+
+    def test_retry_survives_restart(self):
+        self.assertEqual(self.notifier(FakeLine(urllib.error.URLError('down'))).tick(self.due, self.items), 0)
+        key = self.state()['pending']['key']
+        fake = FakeLine(200)
+        self.assertEqual(self.notifier(fake).tick(self.due + 30, self.items), 2)
+        self.assertEqual(fake.requests[0]['headers']['x-line-retry-key'], key)
+
+    def test_conflict_means_already_sent(self):
+        n = self.notifier(FakeLine((409, 'The retry key is already accepted')))
+        self.assertEqual(n.tick(self.due, self.items), 2)
+        self.assertEqual(self.state()['notified'], ['q1', 'r1'])
+
+    def test_rate_limit_and_server_errors_retry(self):
+        fake = FakeLine((429, 'The API rate limit has been exceeded. Try again later.'), 500, 200)
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(self.due, self.items), 0)
+        self.assertEqual(n.tick(self.due + 30, self.items), 0)
+        self.assertEqual(n.tick(self.due + 60, self.items), 2)
+        self.assertEqual(len({r['headers']['x-line-retry-key'] for r in fake.requests}), 1)
+
+    def test_bad_token_pauses_until_secret_changes(self):
+        fake = FakeLine((401, 'Authentication failed'), 200)
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(self.due, self.items), 0)
+        self.assertEqual(n.tick(self.due + 30, self.items), 0)
+        self.assertEqual(n.tick(self.due + 60, self.items), 0)
+        self.assertEqual(len(fake.requests), 1)  # 不反覆重試
+        self.assertEqual(len([m for m in self.logs if 'LINE 拒絕' in m]), 1)
+        self.write_secret('NEW-TOKEN')
+        path = inbox.line_secret_path()
+        bumped = path.stat().st_mtime + 5  # 有些檔案系統的時間精度很粗，明確推後
+        os.utime(path, (bumped, bumped))
+        self.assertEqual(n.tick(self.due + 90, self.items), 2)
+        self.assertEqual(fake.requests[1]['headers']['authorization'], 'Bearer NEW-TOKEN')
+        self.assertNotIn(self.secret, ' '.join(self.logs))
+
+    def test_quota_pauses_until_next_month(self):
+        fake = FakeLine((429, 'You have reached your monthly limit.'), 200)
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(self.due, self.items), 0)
+        self.assertEqual(self.state()['quota_month'], '2026-12')
+        later = self.items + [item('q9', at(2026, 12, 20, 9, 0))]
+        self.assertEqual(n.tick(at(2026, 12, 20, 12, 0), later), 0)
+        self.assertEqual(len(fake.requests), 1)
+        # 服務重開也記得這個月用完了
+        self.assertEqual(self.notifier(fake).tick(at(2026, 12, 31, 12, 0), later), 0)
+        self.assertEqual(len(fake.requests), 1)
+        # 下個月 1 日勿擾時段結束後恢復，用完那段時間累積的一起發
+        self.assertEqual(self.notifier(fake).tick(at(2027, 1, 1, 7, 0), later), 3)
+        self.assertEqual(len([m for m in self.logs if '額度用完' in m]), 1)
+
+    def test_with_real_questions(self):
+        qid = self.ask('--title', '要不要上線', '--option', 'A=要', '--option', 'B=不要')
+        fake = FakeLine(200)
+        # 不設勿擾時段：這個測試跑在幾點都要過
+        self.settings = inbox.line_notify_settings({'line_notify': dict(LINE_SETTINGS, quiet_hours=None)})
+        n = self.notifier(fake)
+        self.assertEqual(n.tick(time.time()), 0)  # 剛放進來，還沒滿 30 分鐘
+        self.assertEqual(n.tick(time.time() + 31 * 60), 1)
+        self.assertEqual(self.state()['notified'], [qid])
+        self.assertNotIn('要不要上線', fake.requests[0]['body']['messages'][0]['text'])
+
+    def test_answered_question_is_not_notified(self):
+        qid = self.ask('--title', '要不要上線', '--option', 'A=要')
+        self.answer(qid)
+        fake = FakeLine(200)
+        self.assertEqual(self.notifier(fake).tick(time.time() + 3 * 3600), 0)
+        self.assertEqual(fake.requests, [])
+
+    def test_line_test_command(self):
+        inbox.write_json(inbox.home() / 'config.json', {'token': 'inbox-token', 'line_notify': LINE_SETTINGS})
+        fake = FakeLine(200)
+        with mock.patch('urllib.request.urlopen', fake), redirect_stdout(io.StringIO()) as out:
+            inbox.main(['line-test'])
+        self.assertIn('已送出', out.getvalue())
+        text = fake.requests[0]['body']['messages'][0]['text']
+        self.assertIn('https://pc.tail1234.ts.net/?openExternalBrowser=1', text)
+        self.assertNotIn('inbox-token', text)
+        self.assertNotIn(self.secret, out.getvalue())
+
+    def test_line_test_without_secret(self):
+        inbox.line_secret_path().unlink()
+        with self.assertRaises(SystemExit) as raised:
+            inbox.main(['line-test'])
+        self.assertIn('line.json', str(raised.exception))
+
+
 class UpdateScriptFile(unittest.TestCase):
     def test_script_is_ascii_with_crlf(self):
         # 非 ASCII 字在 cmd 裡常變亂碼；換行必須是 CRLF，cmd 才解析得對
