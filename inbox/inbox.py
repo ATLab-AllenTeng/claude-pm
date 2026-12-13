@@ -43,6 +43,8 @@ KEEP_DAYS = 30  # 收起的題目留幾天（config 的 keep_days 可改，0 是
 PRUNE_EVERY_SECONDS = 24 * 3600
 TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')  # Tailscale 的位址範圍，連線本身有加密
 TAKEOVER_HOURS = 24  # 出題的對話沒說自己結束、但這麼久沒動靜，就當它不在了（config 的 takeover_hours 可改）
+NOTIFY_CHECK_SECONDS = 30  # LINE 通知執行緒多久看一次
+LINE_PUSH_URL = 'https://api.line.me/v2/bot/message/push'
 
 
 # ---------- 文字編碼 ----------
@@ -739,6 +741,309 @@ def validate_answers(payload, questions):
     return events
 
 
+# ---------- LINE 通知 ----------
+#
+# 有新的題目、知會題、回覆或完成摘要，而且「最新一則」放進來後 wait_minutes（預設 30）分鐘都沒有回應，
+# 就推一則 LINE 給你。只推各分頁的數量和不帶 token 的網址，題目標題與內容一律不出收件匣。
+# 每則項目只通知一次；勿擾時段內到期的先累積，時段結束才發。
+# channel access token 放在 line.json，不放 config.json、不寫進 log。
+
+NOTIFY_KINDS = ('ask', 'info', 'reply', 'report')
+NOTIFY_WAIT_MINUTES = 30
+NOTIFY_QUIET_HOURS = ('23:00', '07:00')
+RETRY_KEY_HOURS = 23  # LINE 的 X-Line-Retry-Key 24 小時內有效，留一小時餘裕
+
+
+def parse_clock(text):
+    """'07:00' 變成一天裡的第幾分鐘；看不懂回 None。"""
+    try:
+        hour, minute = str(text).strip().split(':')
+        hour, minute = int(hour), int(minute)
+    except (ValueError, AttributeError):
+        return None
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour * 60 + minute
+    return None
+
+
+def line_notify_settings(config):
+    """config.json 的 line_notify 整理成固定的樣子。沒寫、或 enabled 不是 true，就是關的。
+
+    看不懂的值用預設，不讓一個打錯的欄位把整個通知弄掉；只有網址寫錯會不放連結（寧可不放，不放錯的）。
+    """
+    raw = config.get('line_notify')
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        wait = float(raw.get('wait_minutes', NOTIFY_WAIT_MINUTES))
+    except (TypeError, ValueError):
+        wait = NOTIFY_WAIT_MINUTES
+    kinds = raw.get('kinds', list(NOTIFY_KINDS))
+    if not isinstance(kinds, list):
+        kinds = list(NOTIFY_KINDS)
+    kinds = tuple(k for k in NOTIFY_KINDS if k in kinds)
+    quiet = raw.get('quiet_hours', list(NOTIFY_QUIET_HOURS))
+    if quiet is None or quiet == [] or quiet == '':
+        quiet = None
+    elif isinstance(quiet, list) and len(quiet) == 2 and None not in map(parse_clock, quiet):
+        quiet = (parse_clock(quiet[0]), parse_clock(quiet[1]))
+        if quiet[0] == quiet[1]:
+            quiet = None
+    else:
+        quiet = (parse_clock(NOTIFY_QUIET_HOURS[0]), parse_clock(NOTIFY_QUIET_HOURS[1]))
+    parsed = parse_public_url(raw.get('url'))
+    return {'enabled': raw.get('enabled') is True, 'wait_seconds': max(wait, 0) * 60,
+            'kinds': kinds, 'quiet': quiet, 'url': parsed[0] if parsed else '',
+            'url_invalid': bool(raw.get('url')) and not parsed}
+
+
+def in_quiet_hours(when, quiet):
+    """when（datetime，機器的當地時間）是不是在勿擾時段裡。時段可以跨午夜，例如 23:00 到 07:00。"""
+    if not quiet:
+        return False
+    start, end = quiet
+    minute = when.hour * 60 + when.minute
+    if start < end:
+        return start <= minute < end
+    return minute >= start or minute < end
+
+
+def created_ts(q):
+    try:
+        return datetime.fromisoformat(q['created']).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return 0.0  # 看不懂就當成很久以前放的：寧可早點通知，不要永遠不通知
+
+
+def awaiting_response(q, kinds):
+    """這則還在等你：種類在通知範圍內、沒被收起、也還沒有回答。
+    完成摘要和回覆按「已讀，刪除」後檔案就不在了，自然不會出現在這裡。"""
+    return q.get('kind', 'ask') in kinds and not q.get('closed') and not q.get('answers')
+
+
+def due_batch(items, notified, now, settings):
+    """這一輪該發的那一批；還不該發回空清單。
+
+    items 是 build_state 的題目，notified 是已經通知過的題號，now 是 time.time()。
+    以「最新一則」計時：還沒通知過的項目裡最新那則放進來滿 wait 才發，期間每進來一則就重新計時，
+    發的時候把這段時間累積的全部算進去。勿擾時段內不發，時段一結束就發。
+    """
+    batch = [q for q in items if q['id'] not in notified and awaiting_response(q, settings['kinds'])]
+    if not batch:
+        return []
+    newest = max(created_ts(q) for q in batch)
+    if now - newest < settings['wait_seconds']:
+        return []
+    if in_quiet_hours(datetime.fromtimestamp(now), settings['quiet']):
+        return []
+    return sorted(batch, key=created_ts)
+
+
+def notify_text(batch, settings, now):
+    """推到 LINE 的那段字：只有各分頁的數量、最早一則的時間和網址，不帶題目標題、內容與 token。"""
+    asks = sum(1 for q in batch if q.get('kind', 'ask') in ('ask', 'info'))
+    replies = sum(1 for q in batch if q.get('kind') == 'reply')
+    reports = sum(1 for q in batch if q.get('kind') == 'report')
+    parts = []
+    if asks:
+        parts.append('待回答 %d 題' % asks)
+    if replies:
+        parts.append('回覆你的問題 %d 則' % replies)
+    if reports:
+        parts.append('完成摘要 %d 則' % reports)
+    earliest = datetime.fromtimestamp(min(created_ts(q) for q in batch))
+    today = datetime.fromtimestamp(now).date()
+    stamp = earliest.strftime('%H:%M') if earliest.date() == today else \
+        '%d/%d %s' % (earliest.month, earliest.day, earliest.strftime('%H:%M'))
+    wait = settings['wait_seconds'] / 60
+    text = '收件匣：%s（最早一則 %s 放入，已超過 %s 分鐘）' % ('、'.join(parts), stamp, '%g' % wait)
+    if settings['url']:
+        text += '\n' + settings['url'] + '/?openExternalBrowser=1'
+    return text
+
+
+def line_secret_path():
+    return home() / 'line.json'
+
+
+def read_line_secret():
+    """line.json 的 channel_access_token 和 user_id；沒有檔、讀不懂或缺欄位回 None。"""
+    path = line_secret_path()
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    token = data.get('channel_access_token')
+    user = data.get('user_id')
+    if not isinstance(token, str) or not token.strip() or not isinstance(user, str) or not user.strip():
+        return None
+    return {'token': token.strip(), 'user_id': user.strip()}
+
+
+def secret_too_open(path):
+    """POSIX 上 line.json 別人讀得到就提醒。Windows 的權限靠 ACL，這裡判斷不了，README 有 icacls 的做法。"""
+    if IS_WINDOWS:
+        return False
+    try:
+        return bool(path.stat().st_mode & 0o077)
+    except OSError:
+        return False
+
+
+class LineError(Exception):
+    """kind：retry 下一輪用同一個 retry key 再送；auth token 或收件人有問題，換了 line.json 才再試；
+    quota 這個月的額度用完了，下個月才再試。"""
+
+    def __init__(self, kind, detail):
+        Exception.__init__(self, detail)
+        self.kind = kind
+
+
+def push_line(secret, text, retry_key, opener=None):
+    """呼叫 LINE 的 push API 發一則文字給你。成功（含 409：同一個 retry key 已經送過）就回傳，失敗丟 LineError。
+    錯誤訊息只留狀態碼和 LINE 回的說明，不帶 token。"""
+    import urllib.error
+    import urllib.request
+    opener = opener or urllib.request.urlopen
+    body = json.dumps({'to': secret['user_id'], 'messages': [{'type': 'text', 'text': text}]},
+                      ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(LINE_PUSH_URL, data=body, method='POST', headers={
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + secret['token'],
+        'X-Line-Retry-Key': retry_key})
+    try:
+        with opener(req, timeout=15) as resp:
+            resp.read()
+        return
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        try:
+            detail = json.loads(exc.read().decode('utf-8')).get('message', '')
+        except Exception:
+            detail = ''
+    except (OSError, ValueError) as exc:  # 連不上、逾時、DNS 等
+        raise LineError('retry', '連不上 LINE（%s）' % type(exc).__name__)
+    if status == 409:
+        return  # 同一個 retry key 的請求 LINE 已經收過了，不會重複送
+    detail = 'HTTP %d %s' % (status, str(detail)[:200])
+    if status == 429 and 'monthly limit' in detail.lower():
+        raise LineError('quota', detail)
+    if status in (400, 401, 403, 404):
+        raise LineError('auth', detail)
+    raise LineError('retry', detail)  # 429 頻率限制、5xx：下一輪再試
+
+
+def notify_state_path():
+    return home() / 'notify-state.json'
+
+
+def read_notify_state():
+    try:
+        data = json.loads(notify_state_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    notified = data.get('notified')
+    pending = data.get('pending')
+    return {'notified': [i for i in notified if isinstance(i, str)] if isinstance(notified, list) else [],
+            'pending': pending if isinstance(pending, dict) else None,
+            'quota_month': data.get('quota_month') if isinstance(data.get('quota_month'), str) else ''}
+
+
+class LineNotifier:
+    """服務裡的 LINE 通知。tick() 每輪被呼叫一次；把 now、opener 換掉就能在測試裡跑。"""
+
+    def __init__(self, settings, opener=None, log=None):
+        self.settings = settings
+        self.opener = opener
+        self.log = log or (lambda msg: print(msg, flush=True))
+        self.warned = set()  # 同一件事只在 log 記一次
+        self.auth_blocked = None  # token 有問題時記下當時 line.json 的修改時間，換了檔才再試
+
+    def warn_once(self, key, message):
+        if key not in self.warned:
+            self.warned.add(key)
+            self.log(message)
+
+    def tick(self, now=None, items=None):
+        """看一輪，該發就發。回傳這輪送出的項目數（沒送是 0）。"""
+        now = time.time() if now is None else now
+        settings = self.settings
+        if not settings['enabled']:
+            return 0
+        path = line_secret_path()
+        secret = read_line_secret()
+        if not secret:
+            self.warn_once('secret', 'LINE 通知已開啟，但 %s 不存在或缺 channel_access_token／user_id，先不發。' % path)
+            return 0
+        self.warned.discard('secret')
+        if secret_too_open(path):
+            self.warn_once('open', '提醒：%s 別人也讀得到，建議 chmod 600。' % path)
+        if settings['url_invalid']:
+            self.warn_once('url', 'line_notify 的 url 看不懂（只收 https://主機[:埠]），通知先不放連結。')
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if self.auth_blocked is not None:
+            if mtime == self.auth_blocked:
+                return 0
+            self.auth_blocked = None  # line.json 換過了：再試一次
+        state = read_notify_state()
+        month = datetime.fromtimestamp(now).strftime('%Y-%m')
+        if state['quota_month'] == month:
+            return 0  # 這個月額度用完了，下個月 1 日才再試
+        if items is None:
+            items = build_state()['questions']
+        notified = set(state['notified'])
+        pending = state['pending']
+        if pending and now - float(pending.get('since') or 0) > RETRY_KEY_HOURS * 3600:
+            pending = None  # retry key 快過期了：丟掉，下面重新組一批
+        if pending:
+            ids = [i for i in pending.get('ids', []) if isinstance(i, str)]
+            text, key = pending.get('text', ''), pending.get('key', '')
+        else:
+            batch = due_batch(items, notified, now, settings)
+            if not batch:
+                return 0
+            ids = [q['id'] for q in batch]
+            text, key = notify_text(batch, settings, now), str(uuid.uuid4())
+            pending = {'ids': ids, 'text': text, 'key': key, 'since': now}
+        try:
+            push_line(secret, text, key, self.opener)
+        except LineError as exc:
+            if exc.kind == 'retry':
+                self.save(state, notified, pending, '')
+                self.warn_once('retry:' + key, 'LINE 通知這次沒送出（%s），下一輪用同一個 retry key 再試。' % exc)
+                return 0
+            self.save(state, notified, None, month if exc.kind == 'quota' else state['quota_month'])
+            if exc.kind == 'quota':
+                self.log('LINE 這個月的免費額度用完了（%s），本月不再推，網頁收件匣照常。' % exc)
+            else:
+                self.auth_blocked = mtime
+                self.log('LINE 拒絕這次推播（%s）：請檢查 %s 的 token 與 user_id，改好後會自動再試。' % (exc, path))
+            return 0
+        keep = {q['id'] for q in items}  # 已經不在的題目不用再記
+        self.save(state, (notified & keep) | set(ids), None, state['quota_month'])
+        self.log('LINE 通知已送出（%d 則項目）。' % len(ids))
+        return len(ids)
+
+    def save(self, state, notified, pending, quota_month):
+        write_json(notify_state_path(), {'notified': sorted(notified), 'pending': pending,
+                                         'quota_month': quota_month})
+
+
+def watch_line_notify(notifier):
+    while True:
+        try:
+            notifier.tick()
+        except Exception as exc:  # 通知出錯不該影響收件匣本身，下一輪再試
+            notifier.warn_once('crash:' + type(exc).__name__, 'LINE 通知出錯（%s），下一輪再試。' % type(exc).__name__)
+        time.sleep(NOTIFY_CHECK_SECONDS)
+
+
 # ---------- 網頁服務 ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -942,6 +1247,9 @@ def serve(config):
     keep_days = keep_days_of(config)
     if keep_days:
         threading.Thread(target=auto_prune, args=(keep_days,), daemon=True).start()
+    line_settings = line_notify_settings(config)
+    if line_settings['enabled']:
+        threading.Thread(target=watch_line_notify, args=(LineNotifier(line_settings),), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1187,6 +1495,28 @@ def cmd_watch(args):
         time.sleep(WATCH_POLL_SECONDS)
 
 
+def cmd_line_test(args):
+    """發一則測試訊息到 LINE，確認 line.json 的 token、user_id 和 config 的 line_notify 都設對了。"""
+    settings = line_notify_settings(load_config())
+    secret = read_line_secret()
+    if not secret:
+        sys.exit('找不到可用的 %s：要有 channel_access_token 和 user_id 兩個欄位。' % line_secret_path())
+    if not settings['enabled']:
+        print('提醒：config.json 的 line_notify.enabled 不是 true，服務不會自動發通知；這次只測連線。')
+    if settings['url_invalid']:
+        print('提醒：line_notify.url 看不懂（只收 https://主機[:埠]），通知不會放連結。')
+    elif not settings['url']:
+        print('提醒：沒設 line_notify.url，通知不會放連結。')
+    text = '收件匣：LINE 通知測試。之後有東西 %g 分鐘沒回應時，會在這裡通知你。' % (settings['wait_seconds'] / 60)
+    if settings['url']:
+        text += '\n' + settings['url'] + '/?openExternalBrowser=1'
+    try:
+        push_line(secret, text, str(uuid.uuid4()))
+    except LineError as exc:
+        sys.exit('沒送出：%s' % exc)
+    print('已送出，請看手機的 LINE。')
+
+
 def cmd_list(args):
     for q in build_state()['questions']:
         if q['closed'] and not args.all:
@@ -1309,6 +1639,7 @@ def main(argv=None):
     p = sub.add_parser('watch', help='給 Stop hook 用：在背景等這個對話的新回覆，有就叫醒它')
     p.add_argument('--max-seconds', type=float, default=0, help='最多等幾秒，0 表示交給 hook 的 timeout')
     p.set_defaults(func=cmd_watch)
+    sub.add_parser('line-test', help='發一則測試訊息到 LINE，確認通知設定').set_defaults(func=cmd_line_test)
     sub.add_parser('serve', help='前景執行網頁服務').set_defaults(func=lambda a: serve(load_config()))
     sub.add_parser('start', help='背景啟動網頁服務').set_defaults(func=cmd_start)
     sub.add_parser('stop', help='停止背景服務').set_defaults(func=cmd_stop)
