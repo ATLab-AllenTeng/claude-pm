@@ -348,7 +348,7 @@ Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Ma
 
 答案送回出題的那個對話，不管它現在在哪個資料夾。那個對話只是閒置、Claude Code 還開著的話，答案放多久都留給它，你回到那個對話送出下一句時就會收到。
 
-對話停下來時，`Stop` hook 會在背景跑 `inbox watch` 等這個對話的新回覆（最多 12 小時）。你一回答，它就以 Claude Code 的 `asyncRewake` 叫醒那個對話，不用等你回去送出下一句。只在那個對話的 Claude Code 還開著時有效；同一則回答只叫醒一次。叫醒的紀錄寫在 `watch.log`。這需要支援 `asyncRewake` 的 Claude Code，不支援的舊版可能把它當成一般 hook 同步執行，讓對話卡在停下的地方直到逾時。
+對話停下來時，`Stop` hook 會在背景跑 `inbox watch` 等這個對話的新回覆（最多 12 小時）。你一回答，它就以 Claude Code 的 `asyncRewake` 叫醒那個對話，不用等你回去送出下一句。只在那個對話的 Claude Code 還開著時有效；同一則回答只叫醒一次。叫醒的紀錄寫在 `watch.log`。這需要支援 `asyncRewake` 的 Claude Code，不支援的舊版可能把它當成一般 hook 同步執行，讓對話卡在停下的地方直到逾時。已在原生 Windows 上的 Claude Code 2.1.346 實測：本機與 Remote Control 對話都能叫醒，閒置 2.5 小時後回覆也照樣叫醒；叫醒後由 agent 自己跑 `inbox take` 取回答案。
 
 出題的對話結束後（關掉、`/clear`、用 `/resume` 切到別的對話），同一個專案（同一個 git 根目錄）裡的其他對話下一輪就會拿到；同一個對話之後被 resume 回來、答案還沒被拿走的話，還是它自己拿。對話沒正常結束就消失（當機、被強制關掉）時收不到結束通知，改看時間：24 小時沒有任何動靜，同專案的其他對話才接手。要改時間，在 `config.json` 加 `"takeover_hours": 小時數`；設 `0` 就只認結束通知、不靠時間猜。
 
