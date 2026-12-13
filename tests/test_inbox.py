@@ -313,10 +313,14 @@ class EntryPoints(Base):
 
     def test_hooks_all_go_through_the_sh_entry_point(self):
         hooks = json.loads((self.ROOT / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
-        self.assertEqual(sorted(hooks), ['SessionEnd', 'SessionStart', 'UserPromptSubmit'])
+        self.assertEqual(sorted(hooks), ['SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'])
         for event, groups in hooks.items():
             command = groups[0]['hooks'][0]['command']
-            self.assertEqual(command, 'sh "${CLAUDE_PLUGIN_ROOT}/bin/inbox" hook', event)
+            verb = 'watch' if event == 'Stop' else 'hook'
+            self.assertEqual(command, 'sh "${CLAUDE_PLUGIN_ROOT}/bin/inbox" ' + verb, event)
+        stop = hooks['Stop'][0]['hooks'][0]
+        self.assertTrue(stop['asyncRewake'])  # 不在背景跑的話，對話會卡在 Stop 直到逾時
+        self.assertGreater(stop['timeout'], 600)
         self.assertNotIn(b'\r', (self.ROOT / 'bin' / 'inbox').read_bytes())  # sh 腳本不能有 CRLF
 
     def test_sh_entry_point_runs_commands_and_hook(self):
