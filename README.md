@@ -114,7 +114,7 @@ inbox reply --title "收件匣重開機會不見嗎？" --body "不會，資料�
 
 ## 你已經有自己的開發規則？疊上去，不要換掉
 
-收件匣不會動你的 `CLAUDE.md`、`AGENTS.md` 或任何現有流程。它只加三樣東西：一個 `inbox` 指令、一個網頁，和幾個 hook（每輪開始時把答案送進 agent、對話結束時記一筆）。
+收件匣不會動你的 `CLAUDE.md`、`AGENTS.md` 或任何現有流程。它只加三樣東西：一個 `inbox` 指令、一個網頁，和幾個 hook（每輪開始時把答案送進 agent、對話停下後有新回覆就叫醒它、對話結束時記一筆）。
 
 所以你原本的規則照舊：哪些事要先問你、哪些事 agent 可以自己決定，都沒有改變，只是「問你」的地方從對話換成收件匣。想讓 agent 這樣用，把下面這段貼進你的 `CLAUDE.md`：
 
@@ -202,6 +202,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `inbox reply --title ... [--body ...]` | 把對使用者提問的回答放一份進收件匣，使用者讀完就刪 |
 | `inbox wait [--timeout 秒]` | 等到有新回覆才結束（預設等 1800 秒） |
 | `inbox take` | 馬上取出這個對話的新回覆 |
+| `inbox watch [--max-seconds 秒]` | 給 `Stop` hook 用：在背景等這個對話的新回覆，有就以 exit code 2 叫醒它 |
 | `inbox close <題號>...` | 把處理完的題目收起來 |
 | `inbox list [--all]` | 列出題目與摘要 |
 | `inbox url` | 印出帶 token 的網址 |
@@ -336,7 +337,8 @@ Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Ma
 | `questions/*.json` | 題目、完成摘要與回覆，一則一檔（摘要是 `r-` 開頭，回覆是 `a-` 開頭） |
 | `events.jsonl` | 你的回答、送達紀錄、收起紀錄；平常只增不改，清理舊題目時才會改寫 |
 | `config.json` | 位址、埠、token、閒置幾小時自動結束、多久沒動靜讓別的對話接手、收起的題目留幾天 |
-| `sessions/` | 每個對話最後一次有動靜的時間、是否已經結束（檔名是對話代號的雜湊，內容是空的） |
+| `sessions/` | 每個對話最後一次有動靜的時間、是否已經結束、目前的 watcher、已經為哪些回答叫醒過（檔名是對話代號的雜湊） |
+| `watch.log` | `inbox watch` 何時開始、叫醒、結束 |
 
 題目與答案都是明文，不要放密碼或金鑰。
 
@@ -345,6 +347,8 @@ Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Ma
 ### 答案送給哪個對話
 
 答案送回出題的那個對話，不管它現在在哪個資料夾。那個對話只是閒置、Claude Code 還開著的話，答案放多久都留給它，你回到那個對話送出下一句時就會收到。
+
+對話停下來時，`Stop` hook 會在背景跑 `inbox watch` 等這個對話的新回覆（最多 12 小時）。你一回答，它就以 Claude Code 的 `asyncRewake` 叫醒那個對話，不用等你回去送出下一句。只在那個對話的 Claude Code 還開著時有效；同一則回答只叫醒一次。叫醒的紀錄寫在 `watch.log`。這需要支援 `asyncRewake` 的 Claude Code，不支援的舊版可能把它當成一般 hook 同步執行，讓對話卡在停下的地方直到逾時。已在原生 Windows 上的 Claude Code 2.1.346 實測：本機與 Remote Control 對話都能叫醒，閒置 2.5 小時後回覆也照樣叫醒；叫醒後由 agent 自己跑 `inbox take` 取回答案。
 
 出題的對話結束後（關掉、`/clear`、用 `/resume` 切到別的對話），同一個專案（同一個 git 根目錄）裡的其他對話下一輪就會拿到；同一個對話之後被 resume 回來、答案還沒被拿走的話，還是它自己拿。對話沒正常結束就消失（當機、被強制關掉）時收不到結束通知，改看時間：24 小時沒有任何動靜，同專案的其他對話才接手。要改時間，在 `config.json` 加 `"takeover_hours": 小時數`；設 `0` 就只認結束通知、不靠時間猜。
 
