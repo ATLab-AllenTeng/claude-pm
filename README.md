@@ -180,6 +180,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | **分頁** | 網頁分成待你回答、回覆你的問題、完成摘要、已回答、已收起五頁，分頁上有數字 |
 | **慢網路也能用** | 輪詢只傳待處理的題目，內容沒變只回 304，回應用 gzip 壓縮；網路慢時自動拉長間隔，網頁在背景時暫停 |
 | **遠端也能看** | `public_url` 設定搭配 Tailscale Serve 或 Cloudflare Tunnel，用 HTTPS 從手機或別台電腦開；可以同時設好幾個網址 |
+| **LINE 通知** | 有東西 30 分鐘沒回應時推一則 LINE，只有數量和網址，不帶題目內容；勿擾時段累積到早上才發 |
 | **答案不會送丟** | 成功交給 agent 才標成已送達；用 `SessionEnd` 判斷對話結束，閒置的對話不會被別的對話搶走答案 |
 | **總PM 遠端也能派工** | 開不了獨立對話時改用子代理；每條線結束發一則完成摘要 |
 | **自己收拾** | 收起超過 30 天的題目自動清掉；背景服務閒置 12 小時自己結束；`inbox stop` 不會誤殺別的程式 |
@@ -191,7 +192,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 ---
 
 <details>
-<summary><b>進階：指令與設定一覽、從手機看、資料放哪、答案送給哪個對話、原生 Windows</b></summary>
+<summary><b>進階：指令與設定一覽、從手機看、LINE 通知、資料放哪、答案送給哪個對話、原生 Windows</b></summary>
 
 ### 指令一覽
 
@@ -208,6 +209,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `inbox url` | 印出帶 token 的網址 |
 | `inbox start` / `inbox stop` | 啟動、停止背景服務 |
 | `inbox prune [--days N]` | 馬上清掉收起很久的題目 |
+| `inbox line-test` | 發一則測試訊息到 LINE，確認通知設定。見「LINE 通知」 |
 
 `--body` 太長時改用 `--body-file 檔案`；`--from 名稱` 可以改顯示的來源（預設是專案資料夾名）。
 
@@ -224,6 +226,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `idle_hours` | `12` | 沒有待回答的題目與未讀摘要、又這麼久沒人連進來，服務自己結束。`0` 是不自動結束 |
 | `takeover_hours` | `24` | 出題的對話沒正常結束、又這麼久沒動靜，同專案的其他對話才接手它的答案。`0` 是只認結束通知 |
 | `keep_days` | `30` | 收起的題目留幾天。`0` 是不自動清 |
+| `line_notify` | 關閉 | 有東西 30 分鐘沒回應時推 LINE 通知。見「LINE 通知」 |
 
 ### 從手機或別台電腦看
 
@@ -315,6 +318,74 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 
 服務不會一直掛著：沒有等你回答的題目、而且 12 小時沒人連進來，它會自己結束，下次 agent 出題時自動再啟動。要改時間，在 `config.json` 加 `"idle_hours": 小時數`；設 `0` 就不自動結束。
 
+### LINE 通知
+
+有新的題目、知會題、回覆或完成摘要，而且最新一則放進來後 30 分鐘都沒有回應（沒作答、沒收起、沒刪掉），服務就推一則 LINE 給你。期間每進來一則就從它重新計 30 分鐘，發的時候把這段時間累積的一起算進去。只開網頁不算回應。
+
+通知只有各分頁的數量和網址，例如：
+
+```
+收件匣：待回答 2 題、完成摘要 1 則（最早一則 10:32 放入，已超過 30 分鐘）
+https://機器名.tailnet名.ts.net/?openExternalBrowser=1
+```
+
+題目標題、內容和 token 都不會出現在 LINE。網址後面的 `openExternalBrowser=1` 讓 LINE 用手機的預設瀏覽器開，那裡才記得住 token；第一次開要貼一次 `inbox url` 印出的完整網址，勾「記在這台裝置」。
+
+其他規則：
+
+- **每則只通知一次。** 通知過的項目之後不再提醒，記在 `notify-state.json`。
+- **勿擾時段** 預設 23:00 到 07:00（照這台機器的時間）。時段內到期的先累積，07:00 發一則。
+- **免費額度** LINE 官方帳號免費方案每月 200 則。用完後 LINE 會拒送，服務在 `server.log` 記一筆，當月不再推，下個月 1 日自動恢復；網頁收件匣不受影響。
+- **出錯時** 網路斷了，下一輪（30 秒後）用同一個 retry key 再送，不會重複；token 或 user_id 不對時記一筆並暫停，改好 `line.json` 後自動再試。
+
+#### 設定步驟
+
+1. 在 [LINE Developers Console](https://developers.line.biz/console/) 建一個 Messaging API channel（會同時建一個 LINE 官方帳號），用手機的 LINE 把這個官方帳號加為好友。
+2. 在 channel 的 **Basic settings** 分頁找到 **Your user ID**（`U` 開頭），在 **Messaging API** 分頁最下面發一個 **Channel access token (long-lived)**。
+3. 在跑收件匣的機器上建 `~/.claude-inbox/line.json`（Windows 是 `%USERPROFILE%\.claude-inbox\line.json`）：
+
+   ```json
+   { "channel_access_token": "剛發的長期 token", "user_id": "U 開頭的那串" }
+   ```
+
+   token 只放這個檔，不要放進 `config.json`、不要進 git。把檔案權限限縮到自己：
+
+   ```powershell
+   # Windows（PowerShell）
+   icacls "$HOME\.claude-inbox\line.json" /inheritance:r /grant:r "${env:USERNAME}:F"
+   ```
+
+   ```sh
+   # macOS／Linux
+   chmod 600 ~/.claude-inbox/line.json
+   ```
+
+4. 在 `~/.claude-inbox/config.json` 加一段 `line_notify`（`url` 填 Tailscale Serve 的網址，不要填會擋登入的網址，也不要帶 token）：
+
+   ```json
+   {
+     "line_notify": {
+       "enabled": true,
+       "url": "https://機器名.tailnet名.ts.net"
+     }
+   }
+   ```
+
+5. 跑 `inbox line-test`，手機收到測試訊息就表示 token 和 user_id 都對了。
+6. `inbox stop` 再 `inbox start`，讓服務帶著新設定重開。
+
+`line_notify` 可以設的欄位：
+
+| 欄位 | 預設 | 意思 |
+|---|---|---|
+| `enabled` | `false` | `true` 才會發。沒有 `line.json` 時就算開了也不動作 |
+| `url` | 沒有 | 通知裡放的網址，只收「協定＋主機＋埠」。沒設就不放連結 |
+| `wait_minutes` | `30` | 最新一則放進來後幾分鐘沒回應才發 |
+| `quiet_hours` | `["23:00", "07:00"]` | 勿擾時段，可以跨午夜。設 `null` 就不設勿擾 |
+| `kinds` | `["ask", "info", "reply", "report"]` | 要通知的種類：題目、知會題、回覆、完成摘要 |
+
+LINE 在中國大陸被封鎖，人在那裡時收不到通知。
+
 ### 更新
 
 Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Marketplaces 裡開啟 auto-update）。要拿新版：
@@ -336,7 +407,9 @@ Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Ma
 |---|---|
 | `questions/*.json` | 題目、完成摘要與回覆，一則一檔（摘要是 `r-` 開頭，回覆是 `a-` 開頭） |
 | `events.jsonl` | 你的回答、送達紀錄、收起紀錄；平常只增不改，清理舊題目時才會改寫 |
-| `config.json` | 位址、埠、token、閒置幾小時自動結束、多久沒動靜讓別的對話接手、收起的題目留幾天 |
+| `config.json` | 位址、埠、token、閒置幾小時自動結束、多久沒動靜讓別的對話接手、收起的題目留幾天、LINE 通知設定 |
+| `line.json` | LINE 的 channel access token 與你的 user ID（自己建，見「LINE 通知」） |
+| `notify-state.json` | 哪些項目已經用 LINE 通知過、還在重試的那一則、本月額度是否用完 |
 | `sessions/` | 每個對話最後一次有動靜的時間、是否已經結束、目前的 watcher、已經為哪些回答叫醒過（檔名是對話代號的雜湊） |
 | `watch.log` | `inbox watch` 何時開始、叫醒、結束 |
 
@@ -359,7 +432,7 @@ Claude Code 不會自動更新這個 marketplace（除非你在 `/plugin` 的 Ma
 - 只收 `Host` 與 `Origin` 符合的請求，擋掉別的網頁偷打你的本機服務。
 - 所有 API 都要 token，本機也一樣：答案會被放進 agent 的上下文，不能讓同一台機器上的其他程式隨便寫入。
 - 頁面把題目文字當純文字顯示，只有網址會變成連結。
-- 回答只在你的機器上流動，沒有任何外送。
+- 回答只在你的機器上流動，沒有任何外送。開了 LINE 通知時，送到 LINE 的只有各分頁的數量和你設的網址，題目、回答與 token 都不送。
 
 ### 需求
 
