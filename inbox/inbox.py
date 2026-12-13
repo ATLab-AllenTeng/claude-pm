@@ -38,6 +38,7 @@ DEFAULT_PORT = 7799
 MAX_BODY = 64 * 1024
 MAX_TEXT = 4000
 IDLE_CHECK_SECONDS = 60
+WATCH_POLL_SECONDS = 3  # inbox watch 多久看一次有沒有新回覆
 KEEP_DAYS = 30  # 收起的題目留幾天（config 的 keep_days 可改，0 是不自動清）
 PRUNE_EVERY_SECONDS = 24 * 3600
 TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')  # Tailscale 的位址範圍，連線本身有加密
@@ -1070,19 +1071,120 @@ def cmd_wait(args):
     sys.exit(2)
 
 
-def cmd_hook(args):
-    """給 Claude Code hook 用：stdin 是 hook 的 JSON，stdout 會進 agent 的上下文。"""
+def read_hook_input():
+    """讀 hook 從 stdin 給的 JSON；讀不懂就當成空的。"""
     try:
         # Windows PowerShell 5.1 寫 stdin 會先送一個 BOM，json.loads 遇到會失敗
         data = json.loads(sys.stdin.read().lstrip('\ufeff') or '{}')
     except ValueError:
         data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def cmd_hook(args):
+    """給 Claude Code hook 用：stdin 是 hook 的 JSON，stdout 會進 agent 的上下文。"""
+    data = read_hook_input()
     session = data.get('session_id', '')
     if data.get('hook_event_name') == 'SessionEnd':
         mark_ended(session)  # 只記下它結束了；這時印出來的東西 agent 已經看不到，不能把回答交給它
         return
     revive_session(session)
     take(session, data.get('cwd') or os.getcwd(), emit=emit_answers)
+
+
+def watch_file(session_id):
+    path = session_file(session_id)
+    return path.with_name(path.name + '.watch')
+
+
+def woken_file(session_id):
+    path = session_file(session_id)
+    return path.with_name(path.name + '.woken')
+
+
+def already_woken(session_id):
+    """已經為哪些回答叫醒過這個對話：同一則回答只叫一次，agent 沒拿也不會一直被叫醒。"""
+    try:
+        return set(woken_file(session_id).read_text(encoding='utf-8').split())
+    except OSError:
+        return set()
+
+
+def remember_woken(session_id, answer_ids):
+    try:
+        with open(woken_file(session_id), 'a', encoding='utf-8') as f:
+            f.write(''.join(i + '\n' for i in answer_ids))
+    except OSError:
+        pass
+
+
+def has_open_items(session_id, events=None):
+    """這個 session 出的題目裡，還有在等使用者回答、或回答還沒送到的嗎？"""
+    return any(q.get('session') == session_id and not q['closed']
+               and (not q['answers'] or any(not a['delivered'] for a in q['answers']))
+               for q in build_state(events)['questions'])
+
+
+def own_deliverable(session_id, cwd, project=None):
+    """只看這個 session 自己出的題目的新回覆：交接給別人的回答不叫醒它，免得同專案每個對話都被叫醒。"""
+    return [(q, a) for q, a in deliverable(session_id, cwd, project=project) if q.get('session') == session_id]
+
+
+def watch_log(message):
+    try:
+        with open(home() / 'watch.log', 'a', encoding='utf-8') as log:
+            log.write('%s %s\n' % (now_iso(), message))
+    except OSError:
+        pass  # 記不下來不該影響叫醒
+
+
+def cmd_watch(args):
+    """給 Stop hook（asyncRewake）用：對話停下後在背景等這個對話的新回覆。
+
+    有回覆就把提示寫到 stderr、以 exit code 2 結束，Claude Code 會把它當提醒叫醒 agent；
+    這裡不標「已送達」，答案仍由 hook 或 inbox take 交出去，叫醒沒成功也不會弄丟回答。
+    """
+    data = read_hook_input()
+    session = data.get('session_id') or os.environ.get('CLAUDE_CODE_SESSION_ID', '')
+    cwd = data.get('cwd') or os.getcwd()
+    short = session[:8]
+    if not session or session_ended(session) or not has_open_items(session):
+        return  # 沒有在等的題目：馬上結束，不佔資源
+    token = uuid.uuid4().hex
+    try:
+        watch_file(session).write_text(token, encoding='utf-8')
+    except OSError:
+        return
+    project = project_of(cwd)
+    deadline = time.time() + args.max_seconds if args.max_seconds else None
+    watch_log('watch 開始 %s pid=%d' % (short, os.getpid()))
+    while True:
+        try:
+            if watch_file(session).read_text(encoding='utf-8') != token:
+                watch_log('watch 被新的取代 %s' % short)
+                return  # 同一個對話又停下一次，新的 watcher 接手
+        except OSError:
+            return
+        if session_ended(session):
+            watch_log('watch 結束：對話已結束 %s' % short)
+            return
+        woken = already_woken(session)
+        pairs = [(q, a) for q, a in own_deliverable(session, cwd, project) if a['event_id'] not in woken]
+        if pairs:
+            ids = sorted({q['id'] for q, _ in pairs})
+            sys.stderr.write('收件匣：使用者剛回覆了 %d 則（%s）。請跑 inbox take 取回並照回覆處理；'
+                             '如果上下文已經出現這些回覆，就直接處理。\n' % (len(pairs), '、'.join(ids)))
+            sys.stderr.flush()
+            remember_woken(session, [a['event_id'] for _, a in pairs])
+            watch_log('watch 叫醒 %s：%s' % (short, ' '.join(ids)))
+            sys.exit(2)
+        if not has_open_items(session):
+            watch_log('watch 結束：題目都收起了 %s' % short)
+            return
+        if deadline and time.time() > deadline:
+            watch_log('watch 逾時 %s' % short)
+            return
+        time.sleep(WATCH_POLL_SECONDS)
 
 
 def cmd_list(args):
@@ -1204,6 +1306,9 @@ def main(argv=None):
     p.add_argument('--days', type=int, help='收起超過幾天才刪，預設用 config 的 keep_days（30）')
     p.set_defaults(func=cmd_prune)
     sub.add_parser('hook', help='給 Claude Code hook 用').set_defaults(func=cmd_hook)
+    p = sub.add_parser('watch', help='給 Stop hook 用：在背景等這個對話的新回覆，有就叫醒它')
+    p.add_argument('--max-seconds', type=float, default=0, help='最多等幾秒，0 表示交給 hook 的 timeout')
+    p.set_defaults(func=cmd_watch)
     sub.add_parser('serve', help='前景執行網頁服務').set_defaults(func=lambda a: serve(load_config()))
     sub.add_parser('start', help='背景啟動網頁服務').set_defaults(func=cmd_start)
     sub.add_parser('stop', help='停止背景服務').set_defaults(func=cmd_stop)

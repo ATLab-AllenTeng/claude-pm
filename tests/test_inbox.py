@@ -344,6 +344,114 @@ class EntryPoints(Base):
         self.assertIn('問題標題', listed.stdout.decode('utf-8'))
 
 
+class Watch(Base):
+    """Stop hook（asyncRewake）用的 inbox watch：有自己的新回覆就 exit 2 叫醒，否則安靜結束。"""
+
+    def watch(self, session='sess-1', max_seconds=0, sleep=None):
+        payload = json.dumps({'hook_event_name': 'Stop', 'session_id': session, 'cwd': str(self.project)})
+        err = io.StringIO()
+        patches = [mock.patch('sys.stdin', io.StringIO(payload)), mock.patch('sys.stderr', err),
+                   mock.patch.object(inbox, 'WATCH_POLL_SECONDS', 0.01)]
+        if sleep:
+            patches.append(mock.patch.object(inbox.time, 'sleep', sleep))
+        for patch in patches:
+            patch.start()
+        code = 0
+        try:
+            inbox.main(['watch', '--max-seconds', str(max_seconds)])
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+        return code, err.getvalue()
+
+    def test_exits_right_away_when_nothing_is_waiting(self):
+        code, err = self.watch(max_seconds=30)
+        self.assertEqual((code, err), (0, ''))
+        self.assertFalse(inbox.watch_file('sess-1').exists())
+
+    def test_wakes_with_exit_2_and_leaves_the_answer_undelivered(self):
+        qid = self.ask('--title', '要哪個？', '--option', 'A=甲')
+        self.answer(qid)
+        code, err = self.watch(max_seconds=30)
+        self.assertEqual(code, 2)
+        self.assertIn(qid, err)
+        self.assertIn('inbox take', err)
+        q = inbox.build_state()['questions'][0]
+        self.assertFalse(q['answers'][0]['delivered'])  # 交出去仍是 hook／take 的事
+
+    def test_wakes_when_the_answer_arrives_while_watching(self):
+        qid = self.ask('--title', '要哪個？', '--option', 'A=甲')
+        calls = []
+
+        def sleep(_):
+            calls.append(1)
+            if len(calls) == 2:
+                self.answer(qid)
+        code, err = self.watch(max_seconds=30, sleep=sleep)
+        self.assertEqual(code, 2)
+        self.assertIn(qid, err)
+
+    def test_times_out_quietly(self):
+        self.ask('--title', '要哪個？')
+        code, err = self.watch(max_seconds=0.05)
+        self.assertEqual((code, err), (0, ''))
+
+    def test_newer_watcher_takes_over(self):
+        self.ask('--title', '要哪個？')
+
+        def sleep(_):
+            inbox.watch_file('sess-1').write_text('newer', encoding='utf-8')
+        code, err = self.watch(max_seconds=30, sleep=sleep)
+        self.assertEqual((code, err), (0, ''))
+
+    def test_stops_when_the_session_ends(self):
+        self.ask('--title', '要哪個？')
+
+        def sleep(_):
+            inbox.mark_ended('sess-1')
+        code, err = self.watch(max_seconds=30, sleep=sleep)
+        self.assertEqual((code, err), (0, ''))
+
+    def test_stops_when_the_question_is_closed(self):
+        qid = self.ask('--title', '要哪個？')
+
+        def sleep(_):
+            with redirect_stdout(io.StringIO()):
+                inbox.main(['close', qid])
+        code, err = self.watch(max_seconds=30, sleep=sleep)
+        self.assertEqual((code, err), (0, ''))
+
+    def test_does_not_wake_for_another_sessions_answer(self):
+        qid = self.ask('--title', '別人的題目', '--option', 'A=甲')
+        self.answer(qid)
+        inbox.mark_ended('sess-1')  # 出題的走了，答案可以交接給 sess-2，但不該因此叫醒 sess-2
+        code, err = self.watch(session='sess-2', max_seconds=30)
+        self.assertEqual((code, err), (0, ''))
+
+    def test_wakes_only_once_for_the_same_answer(self):
+        qid = self.ask('--title', '要哪個？', '--option', 'A=甲')
+        self.answer(qid)
+        self.assertEqual(self.watch(max_seconds=30)[0], 2)
+        # agent 被叫醒卻沒去拿：下一次停下時不該馬上又叫醒（否則會一直循環）
+        self.assertEqual(self.watch(max_seconds=0.05), (0, ''))
+        qid2 = self.ask('--title', '第二題', '--option', 'A=甲')
+        self.answer(qid2)
+        code, err = self.watch(max_seconds=30)
+        self.assertEqual(code, 2)
+        self.assertIn(qid2, err)
+        self.assertNotIn(qid, err)
+
+    def test_already_delivered_answer_does_not_wake(self):
+        qid = self.ask('--title', '要哪個？', '--option', 'A=甲')
+        self.answer(qid)
+        with redirect_stdout(io.StringIO()):
+            inbox.main(['take'])
+        code, err = self.watch(max_seconds=30)
+        self.assertEqual((code, err), (0, ''))
+
+
 class Ordering(Base):
     def test_items_come_back_in_the_order_they_were_posted_even_within_one_second(self):
         titles = ['第 %d 則' % i for i in range(1, 7)]
