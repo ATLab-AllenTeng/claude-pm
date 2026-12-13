@@ -1495,6 +1495,27 @@ def cmd_watch(args):
         time.sleep(WATCH_POLL_SECONDS)
 
 
+def cmd_line_test(args):
+    """發一則測試訊息到 LINE，確認 line.json 的 token、user_id 和 config 的 line_notify 都設對了。"""
+    settings = line_notify_settings(load_config())
+    secret = read_line_secret()
+    if not secret:
+        sys.exit('找不到可用的 %s：要有 channel_access_token 和 user_id 兩個欄位。' % line_secret_path())
+    if not settings['enabled']:
+        print('提醒：config.json 的 line_notify.enabled 不是 true，服務不會自動發通知；這次只測連線。')
+    if settings['url_invalid']:
+        print('提醒：line_notify.url 看不懂（只收 https://主機[:埠]），通知不會放連結。')
+    elif not settings['url']:
+        print('提醒：沒設 line_notify.url，通知不會放連結。')
+    text = '收件匣：LINE 通知測試。之後有東西 %g 分鐘沒回應時，會在這裡通知你。' % (settings['wait_seconds'] / 60)
+    if settings['url']:
+        text += '\n' + settings['url'] + '/?openExternalBrowser=1'
+    try:
+        push_line(secret, text, str(uuid.uuid4()))
+    except LineError as exc:
+        sys.exit('沒送出：%s' % exc)
+    print('已送出，請看手機的 LINE。')
+
 
 def cmd_list(args):
     for q in build_state()['questions']:
@@ -1618,6 +1639,7 @@ def main(argv=None):
     p = sub.add_parser('watch', help='給 Stop hook 用：在背景等這個對話的新回覆，有就叫醒它')
     p.add_argument('--max-seconds', type=float, default=0, help='最多等幾秒，0 表示交給 hook 的 timeout')
     p.set_defaults(func=cmd_watch)
+    sub.add_parser('line-test', help='發一則測試訊息到 LINE，確認通知設定').set_defaults(func=cmd_line_test)
     sub.add_parser('serve', help='前景執行網頁服務').set_defaults(func=lambda a: serve(load_config()))
     sub.add_parser('start', help='背景啟動網頁服務').set_defaults(func=cmd_start)
     sub.add_parser('stop', help='停止背景服務').set_defaults(func=cmd_stop)
