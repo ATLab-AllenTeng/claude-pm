@@ -1369,12 +1369,15 @@ def run_powershell(script):
     """跑一段 PowerShell，回傳 (結束碼, 輸出)。用 -EncodedCommand 傳，不用煩惱引號與跳脫。"""
     # 錯誤也轉成一行純文字；不然重導向時 PowerShell 會吐一大串 CLIXML
     script = ('[Console]::OutputEncoding = [Text.Encoding]::UTF8\n'
+              '$ProgressPreference = "SilentlyContinue"\n'  # 進度列會以 CLIXML 寫進 stderr
               'try {\n' + script + '\n} catch { Write-Output ("ERROR: " + $_.Exception.Message); exit 1 }\n'
               'exit 0')  # 不明講的話，PowerShell 會拿最後一個指令的 $? 當結束碼，常常是 1
     encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
     done = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
                           capture_output=True, timeout=120)
-    out = (done.stdout + done.stderr).decode('utf-8', 'replace').strip()
+    out = done.stdout.decode('utf-8', 'replace').strip()
+    if done.returncode and not out:  # 連 try 都沒進去（例如語法錯誤）才看 stderr
+        out = done.stderr.decode('utf-8', 'replace').strip()
     return done.returncode, out
 
 
