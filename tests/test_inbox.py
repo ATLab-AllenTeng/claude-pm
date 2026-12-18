@@ -1658,7 +1658,7 @@ class Autostart(Base):
         ran = json.loads(record.read_text())
         self.assertEqual(ran['version'], '0.7.10')  # 照版本號比，不是照字母
         self.assertEqual(ran['argv'], ['serve'])
-        self.assertEqual(Path(ran['home']), inbox.home())  # 資料夾跟著啟動程式走
+        self.assertTrue(os.path.samefile(ran['home'], inbox.home()))  # 資料夾跟著啟動程式走（Windows 可能給短檔名）
         self.assertIn('started', (inbox.home() / 'server.log').read_text(encoding='utf-8'))
 
     def test_launcher_falls_back_when_not_installed_from_cache(self):

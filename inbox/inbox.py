@@ -1367,7 +1367,9 @@ def ps_quote(text):
 
 def run_powershell(script):
     """跑一段 PowerShell，回傳 (結束碼, 輸出)。用 -EncodedCommand 傳，不用煩惱引號與跳脫。"""
-    script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n' + script
+    # 錯誤也轉成一行純文字；不然重導向時 PowerShell 會吐一大串 CLIXML
+    script = ('[Console]::OutputEncoding = [Text.Encoding]::UTF8\n'
+              'try {\n' + script + '\n} catch { Write-Output ("ERROR: " + $_.Exception.Message); exit 1 }')
     encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
     done = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
                           capture_output=True, timeout=120)
@@ -1415,7 +1417,7 @@ def cmd_autostart(args):
         print('上次執行：%s，結果代碼 %s' % (info.get('last') or '還沒執行過', info.get('result', '?')))
         return
     launcher = write_launcher()
-    user = '[System.Security.Principal.WindowsIdentity]::GetCurrent().Name'
+    user = '$user'
     if args.at_startup:
         # S4U：不必登入、也不存密碼；開機就跑。註冊這種排程要系統管理員權限
         trigger = '$t = New-ScheduledTaskTrigger -AtStartup\n'
@@ -1425,6 +1427,7 @@ def cmd_autostart(args):
         principal = '$p = New-ScheduledTaskPrincipal -UserId %s -LogonType Interactive -RunLevel Limited\n' % user
     code, out = run_powershell(
         '$ErrorActionPreference = "Stop"\n'
+        '$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n'
         '$a = New-ScheduledTaskAction -Execute %s -Argument %s -WorkingDirectory %s\n'
         % (ps_quote(windowless_python()), ps_quote('"%s"' % launcher), ps_quote(home()))
         + trigger + principal +
