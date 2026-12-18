@@ -1691,6 +1691,23 @@ class Autostart(Base):
                     self.assertIn('已設定：' + when, out.getvalue())
                     self.assertIn(name, out.getvalue())
                     self.assertTrue((inbox.home() / 'autostart.py').is_file())
+                # 真的觸發排程：它要能在沒有視窗、沒有我們的環境變數下把服務叫起來
+                config = inbox.load_config()
+                config['port'] = 7861
+                (inbox.home() / 'config.json').write_text(json.dumps(config), encoding='utf-8')
+                code, out = inbox.run_powershell('Start-ScheduledTask -TaskName %s\n"ok"' % inbox.ps_quote(name))
+                self.assertEqual((code, out), (0, 'ok'))
+                up = False
+                for _ in range(60):
+                    time.sleep(0.5)
+                    if inbox.server_alive(inbox.load_config()):
+                        up = True
+                        break
+                log = (inbox.home() / 'server.log').read_text(encoding='utf-8') if (inbox.home() / 'server.log').exists() else ''
+                self.assertTrue(up, log)
+                self.assertRegex(log, r'\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] 收件匣服務已啟動')
+                with redirect_stdout(io.StringIO()):
+                    inbox.main(['stop'])
             finally:
                 with redirect_stdout(io.StringIO()) as out:
                     inbox.main(['autostart', 'off'])
