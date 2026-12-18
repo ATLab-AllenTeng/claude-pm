@@ -4,6 +4,7 @@
 只用 Python 標準庫（3.9 以上）。資料放在 $CLAUDE_INBOX_HOME（預設 ~/.claude-inbox）。
 """
 import argparse
+import base64
 import gzip
 import hashlib
 import html
@@ -1263,6 +1264,182 @@ def serve(config):
             pass
 
 
+class Stamped:
+    """包住 stdout／stderr，每一行前面加上時間。服務的輸出寫進 server.log，
+    有了時間才對得上「什麼時候斷的、那時發生了什麼事」。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.fresh = True
+
+    def write(self, text):
+        out = []
+        for part in text.splitlines(keepends=True):
+            if self.fresh:
+                out.append(time.strftime('[%Y-%m-%d %H:%M:%S] '))
+            out.append(part)
+            self.fresh = part.endswith('\n')
+        self.stream.write(''.join(out))
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def cmd_serve(args):
+    if not isinstance(sys.stdout, Stamped):
+        sys.stdout = Stamped(sys.stdout)
+        sys.stderr = Stamped(sys.stderr)
+    config = load_config()
+    if server_alive(config):  # 開機排程和 agent 出題可能同時想啟動：已經有一個在跑就不再起
+        print('已經有收件匣服務在跑，這次不再啟動。', flush=True)
+        return
+    serve(config)
+
+
+# ---------- 開機／登入時自動啟動（Windows 工作排程器） ----------
+
+TASK_NAME = 'Claude Inbox'
+
+# 排程執行的小程式，放在資料夾裡（路徑不會隨版本變）。每次執行時挑 plugin 快取裡最新的版本，
+# 所以更新 plugin 後不用重新設定排程
+LAUNCHER = """# 由 inbox autostart on 產生：開機或登入時啟動收件匣服務。可以刪掉，重新執行 inbox autostart on 會再產生
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+VERSIONS = %(versions)s  # plugin 快取裡各版本所在的資料夾；不是從快取裝的就是 None
+FALLBACK = %(fallback)s  # 找不到任何版本時用這份
+
+
+def newest():
+    best = None
+    if VERSIONS and Path(VERSIONS).is_dir():
+        for d in Path(VERSIONS).iterdir():
+            try:
+                key = tuple(int(x) for x in d.name.split('.'))
+            except ValueError:
+                continue
+            script = d / 'inbox' / 'inbox.py'
+            if script.is_file() and (best is None or key > best[0]):
+                best = (key, script)
+    return str(best[1]) if best else FALLBACK
+
+
+here = Path(__file__).resolve().parent
+env = dict(os.environ, CLAUDE_INBOX_HOME=str(here))
+with open(here / 'server.log', 'a', encoding='utf-8') as log:
+    sys.exit(subprocess.call([sys.executable, newest(), 'serve'], stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, cwd=str(here), env=env))
+"""
+
+
+def task_name():
+    return os.environ.get('CLAUDE_INBOX_TASK') or TASK_NAME  # 測試時換一個名字，不動到真的排程
+
+
+def version_key(name):
+    try:
+        return tuple(int(x) for x in name.split('.'))
+    except ValueError:
+        return None
+
+
+def write_launcher(source=None):
+    """寫出排程要執行的啟動程式，回傳它的路徑。source 是這份 inbox.py 的位置：
+    在 plugin 快取裡（.../<版本>/inbox/inbox.py）就記下各版本所在的資料夾。"""
+    source = Path(source or __file__).resolve()
+    version_dir = source.parent.parent
+    versions = version_dir.parent if version_key(version_dir.name) else None
+    path = home() / 'autostart.py'
+    path.write_text(LAUNCHER % {'versions': repr(str(versions)) if versions else 'None',
+                                'fallback': repr(str(source))}, encoding='utf-8')
+    return path
+
+
+def ps_quote(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def run_powershell(script):
+    """跑一段 PowerShell，回傳 (結束碼, 輸出)。用 -EncodedCommand 傳，不用煩惱引號與跳脫。"""
+    script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n' + script
+    encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+    done = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                          capture_output=True, timeout=120)
+    out = (done.stdout + done.stderr).decode('utf-8', 'replace').strip()
+    return done.returncode, out
+
+
+def windowless_python():
+    """排程用 pythonw.exe：不會跳出黑色視窗。找不到就用目前這個 python。"""
+    exe = Path(sys.executable)
+    quiet = exe.with_name('pythonw.exe')
+    return str(quiet if quiet.is_file() else exe)
+
+
+def cmd_autostart(args):
+    if not IS_WINDOWS:
+        sys.exit('開機或登入時自動啟動目前只支援 Windows（用工作排程器）。')
+    name = ps_quote(task_name())
+    if args.action == 'off':
+        code, out = run_powershell(
+            '$t = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue\n'
+            'if ($t) { Unregister-ScheduledTask -TaskName %s -Confirm:$false; "removed" } else { "none" }'
+            % (name, name))
+        if code:
+            sys.exit('取消失敗：' + out)
+        print('已取消自動啟動。' if out.endswith('removed') else '本來就沒有設定自動啟動。')
+        return
+    if args.action == 'status':
+        code, out = run_powershell(
+            '$t = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue\n'
+            'if (-not $t) { "none"; exit }\n'
+            '$i = Get-ScheduledTaskInfo -TaskName %s\n'
+            '"state=" + $t.State\n'
+            '"trigger=" + (($t.Triggers | ForEach-Object { $_.CimClass.CimClassName }) -join ",")\n'
+            '"last=" + $i.LastRunTime\n'
+            '"result=" + $i.LastTaskResult' % (name, name))
+        if code:
+            sys.exit('查詢失敗：' + out)
+        if out.endswith('none'):
+            print('沒有設定自動啟動。要設定就跑：inbox autostart on')
+            return
+        info = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+        when = '開機時' if 'Boot' in info.get('trigger', '') else '登入時'
+        print('已設定：%s自動啟動收件匣服務（排程名稱「%s」，狀態 %s）' % (when, task_name(), info.get('state', '?')))
+        print('上次執行：%s，結果代碼 %s' % (info.get('last') or '還沒執行過', info.get('result', '?')))
+        return
+    launcher = write_launcher()
+    user = '[System.Security.Principal.WindowsIdentity]::GetCurrent().Name'
+    if args.at_startup:
+        # S4U：不必登入、也不存密碼；開機就跑。註冊這種排程要系統管理員權限
+        trigger = '$t = New-ScheduledTaskTrigger -AtStartup\n'
+        principal = '$p = New-ScheduledTaskPrincipal -UserId %s -LogonType S4U -RunLevel Limited\n' % user
+    else:
+        trigger = '$t = New-ScheduledTaskTrigger -AtLogOn -User %s\n' % user
+        principal = '$p = New-ScheduledTaskPrincipal -UserId %s -LogonType Interactive -RunLevel Limited\n' % user
+    code, out = run_powershell(
+        '$ErrorActionPreference = "Stop"\n'
+        '$a = New-ScheduledTaskAction -Execute %s -Argument %s -WorkingDirectory %s\n'
+        % (ps_quote(windowless_python()), ps_quote('"%s"' % launcher), ps_quote(home()))
+        + trigger + principal +
+        # 不限執行時間（預設 3 天就會被停掉）；已經在跑就不再起第二個
+        '$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries '
+        '-DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew\n'
+        'Register-ScheduledTask -TaskName %s -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null\n'
+        '"ok"' % name)
+    if code or not out.endswith('ok'):
+        hint = '（開機時啟動要用「以系統管理員身分執行」的 PowerShell 來設定）' if args.at_startup else ''
+        sys.exit('設定失敗%s：%s' % (hint, out))
+    print('已設定：%s自動啟動收件匣服務（排程名稱「%s」）。' % ('開機時' if args.at_startup else '登入時', task_name()))
+    print('它每次會挑 plugin 快取裡最新的版本，更新 plugin 後不用重新設定。現在要啟動，請跑 inbox start。')
+
+
 def server_alive(config):
     import urllib.request
     host = 'localhost' if is_loopback(config['host']) else config['host']
@@ -1289,8 +1466,16 @@ def ensure_server(config):
             # 脫離目前的主控台：不跳視窗，hook 或終端機結束時也不會被一起帶走
             flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                      | subprocess.CREATE_NO_WINDOW)
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=where,
-                             creationflags=flags, close_fds=True)
+            # 也脫離啟動它的程式所在的工作群組（job object）：Claude 把它執行的程式放在同一個群組時，
+            # 那個對話或 app 一關，群組裡的程式會被一起結束，連收件匣服務也被帶走、log 裡什麼都沒留。
+            # 有的群組不允許脫離（會回「存取被拒」），那就照原本的方式啟動
+            try:
+                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=where,
+                                 creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                                 close_fds=True)
+            except OSError:
+                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=where,
+                                 creationflags=flags, close_fds=True)
         else:
             subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=where,
                              start_new_session=True)
@@ -1640,10 +1825,14 @@ def main(argv=None):
     p.add_argument('--max-seconds', type=float, default=0, help='最多等幾秒，0 表示交給 hook 的 timeout')
     p.set_defaults(func=cmd_watch)
     sub.add_parser('line-test', help='發一則測試訊息到 LINE，確認通知設定').set_defaults(func=cmd_line_test)
-    sub.add_parser('serve', help='前景執行網頁服務').set_defaults(func=lambda a: serve(load_config()))
+    sub.add_parser('serve', help='前景執行網頁服務').set_defaults(func=cmd_serve)
     sub.add_parser('start', help='背景啟動網頁服務').set_defaults(func=cmd_start)
     sub.add_parser('stop', help='停止背景服務').set_defaults(func=cmd_stop)
     sub.add_parser('url', help='印出網址').set_defaults(func=cmd_url)
+    p = sub.add_parser('autostart', help='設定開機或登入時自動啟動服務（Windows）')
+    p.add_argument('action', choices=['on', 'off', 'status'])
+    p.add_argument('--at-startup', action='store_true', help='開機就啟動，不必登入（要系統管理員權限）')
+    p.set_defaults(func=cmd_autostart)
     use_utf8_stdio()
     args = parser.parse_args(argv)
     args.func(args)
