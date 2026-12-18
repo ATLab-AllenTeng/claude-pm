@@ -210,6 +210,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `inbox start` / `inbox stop` | 啟動、停止背景服務 |
 | `inbox prune [--days N]` | 馬上清掉收起很久的題目 |
 | `inbox line-test` | 發一則測試訊息到 LINE，確認通知設定。見「LINE 通知」 |
+| `inbox autostart on [--at-startup]` / `off` / `status` | Windows：用工作排程器在登入時（或開機時）自動啟動服務。見「原生 Windows」 |
 
 `--body` 太長時改用 `--body-file 檔案`；`--from 名稱` 可以改顯示的來源（預設是專案資料夾名）。
 
@@ -445,7 +446,24 @@ Python 3.9 以上。答案自動送回 agent 需要 Claude Code；其他 agent �
 - **在 PowerShell 或 cmd 裡**自己下指令時用 `bin\inbox.cmd`。它先試 `python`，不能執行時改用 `py -3`（從 python.org 安裝卻沒勾「加入 PATH」時，只有 `py` 啟動器能用）。
 - **預設埠 7799 可能綁不到**。Hyper-V、WSL、Docker 會保留一段埠範圍，落在裡面的埠沒人在用也綁不到，`server.log` 會寫出原因。用 `netsh interface ipv4 show excludedportrange protocol=tcp` 查，再到 `config.json` 換一個 `port`。
 - **沒有 600／700 這種檔案權限**。`~/.claude-inbox`（也就是 `C:\Users\你\.claude-inbox`）的保護靠使用者資料夾本身的存取控制。
-- **背景服務是沒有視窗的獨立行程**，關掉終端機不會把它一起關掉；用 `inbox stop` 停。
+- **背景服務是沒有視窗的獨立行程**，關掉終端機不會把它一起關掉；用 `inbox stop` 停。啟動時也會盡量脫離啟動它的程式所在的工作群組（job object），避免啟動它的 Claude 對話或 app 一關，服務就被一起結束。
+- **`server.log` 每一行都有時間**，服務斷掉時可以對照當時發生了什麼事。用 PowerShell 5 看時要加 `-Encoding UTF8`，不然中文會變亂碼：`Get-Content $HOME\.claude-inbox\server.log -Tail 30 -Encoding UTF8`。
+
+#### 開機或登入時自動啟動
+
+收件匣服務平常是 agent 出題時順手啟動的。VM 重開機、或服務被意外中斷後，要等 agent 下次出題才會回來，這段時間網頁打不開，LINE 也不會提醒。要讓它自己回來：
+
+```powershell
+inbox autostart on                # 登入 Windows 時啟動（不需要系統管理員權限）
+inbox autostart on --at-startup   # 開機就啟動，不必登入；要用「以系統管理員身分執行」的 PowerShell 設定
+inbox autostart status            # 看設定與上次執行結果
+inbox autostart off               # 取消
+```
+
+- 會在工作排程器建立一個叫「Claude Inbox」的排程，執行 `~/.claude-inbox/autostart.py`。它每次挑 plugin 快取裡最新的版本來跑，**更新 plugin 後不用重新設定**。
+- 服務已經在跑時不會再起第二個。
+- Azure 這類遠端 VM 重開機後通常沒有人登入，要選 `--at-startup`。
+- 想讓服務一直開著、不因閒置結束，記得在 `config.json` 設 `"idle_hours": 0`；否則它還是會在閒置 12 小時後自己結束，直到下次開機或 agent 出題才再啟動。
 
 ### 開發
 
