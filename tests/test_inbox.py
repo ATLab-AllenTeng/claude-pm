@@ -1610,6 +1610,115 @@ class LineNotifier(Base):
         self.assertIn('line.json', str(raised.exception))
 
 
+
+class ServerLog(Base):
+    def test_each_line_gets_a_timestamp(self):
+        out = io.StringIO()
+        stamped = inbox.Stamped(out)
+        stamped.write('第一行\n第二')
+        stamped.write('行接著寫\n')
+        stamped.write('')
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line, text in zip(lines, ('第一行', '第二行接著寫')):
+            self.assertRegex(line, r'^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ' + text + '$')
+
+    def test_serve_does_not_start_a_second_server(self):
+        with mock.patch.object(inbox, 'server_alive', return_value=True), \
+                mock.patch.object(inbox, 'serve') as serve, \
+                mock.patch.object(sys, 'stdout', io.StringIO()) as out, \
+                mock.patch.object(sys, 'stderr', io.StringIO()):
+            inbox.cmd_serve(None)
+            serve.assert_not_called()
+            self.assertIn('已經有收件匣服務在跑', out.getvalue())
+
+
+class Autostart(Base):
+    def fake_cache(self, versions):
+        """做一個假的 plugin 快取：每個版本的 inbox.py 只把自己的版本、參數、資料夾寫進 ran.json。"""
+        root = Path(self.tmp.name) / 'cache' / 'claude-pm' / 'inbox'
+        record = Path(self.tmp.name) / 'ran.json'
+        for v in versions:
+            d = root / v / 'inbox'
+            d.mkdir(parents=True)
+            (d / 'inbox.py').write_text(
+                'import json, os, sys\n'
+                'print("started")\n'
+                'json.dump({"version": %r, "argv": sys.argv[1:], "home": os.environ.get("CLAUDE_INBOX_HOME")},'
+                ' open(%r, "w"))\n' % (v, str(record)), encoding='utf-8')
+        return root, record
+
+    def test_launcher_runs_newest_cached_version(self):
+        root, record = self.fake_cache(['0.7.9', '0.7.10', '0.6.0', 'not-a-version'])
+        launcher = inbox.write_launcher(root / '0.7.9' / 'inbox' / 'inbox.py')
+        self.assertEqual(launcher, inbox.home() / 'autostart.py')
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_INBOX_HOME'}
+        done = subprocess.run([sys.executable, str(launcher)], env=env, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        ran = json.loads(record.read_text())
+        self.assertEqual(ran['version'], '0.7.10')  # 照版本號比，不是照字母
+        self.assertEqual(ran['argv'], ['serve'])
+        self.assertTrue(os.path.samefile(ran['home'], inbox.home()))  # 資料夾跟著啟動程式走（Windows 可能給短檔名）
+        self.assertIn('started', (inbox.home() / 'server.log').read_text(encoding='utf-8'))
+
+    def test_launcher_falls_back_when_not_installed_from_cache(self):
+        source = Path(self.tmp.name) / 'repo' / 'inbox' / 'inbox.py'
+        source.parent.mkdir(parents=True)
+        record = Path(self.tmp.name) / 'ran.json'
+        source.write_text('import json, sys\njson.dump(sys.argv[1:], open(%r, "w"))\n' % str(record),
+                          encoding='utf-8')
+        launcher = inbox.write_launcher(source)
+        subprocess.run([sys.executable, str(launcher)], timeout=60, check=True)
+        self.assertEqual(json.loads(record.read_text()), ['serve'])
+
+    @unittest.skipIf(os.name == 'nt', '這裡測非 Windows 的提示')
+    def test_autostart_is_windows_only_elsewhere(self):
+        with self.assertRaises(SystemExit) as caught:
+            inbox.main(['autostart', 'on'])
+        self.assertIn('只支援 Windows', str(caught.exception.code))
+
+    @unittest.skipUnless(os.name == 'nt', '只在 Windows 上跑：實際註冊、查詢、取消工作排程')
+    def test_register_status_and_remove_scheduled_task(self):
+        name = 'Claude Inbox test %d' % os.getpid()
+        with mock.patch.dict(os.environ, {'CLAUDE_INBOX_TASK': name}):
+            try:
+                for extra, when in (([], '登入時'), (['--at-startup'], '開機時')):
+                    with redirect_stdout(io.StringIO()) as out:
+                        inbox.main(['autostart', 'on'] + extra)
+                    self.assertIn('已設定：' + when, out.getvalue())
+                    with redirect_stdout(io.StringIO()) as out:
+                        inbox.main(['autostart', 'status'])
+                    self.assertIn('已設定：' + when, out.getvalue())
+                    self.assertIn(name, out.getvalue())
+                    self.assertTrue((inbox.home() / 'autostart.py').is_file())
+                # 真的觸發排程：它要能在沒有視窗、沒有我們的環境變數下把服務叫起來
+                config = inbox.load_config()
+                config['port'] = 7861
+                (inbox.home() / 'config.json').write_text(json.dumps(config), encoding='utf-8')
+                code, out = inbox.run_powershell('Start-ScheduledTask -TaskName %s\n"ok"' % inbox.ps_quote(name))
+                self.assertEqual((code, out), (0, 'ok'))
+                up = False
+                for _ in range(60):
+                    time.sleep(0.5)
+                    if inbox.server_alive(inbox.load_config()):
+                        up = True
+                        break
+                log = (inbox.home() / 'server.log').read_text(encoding='utf-8') if (inbox.home() / 'server.log').exists() else ''
+                self.assertTrue(up, log)
+                self.assertRegex(log, r'\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] 收件匣服務已啟動')
+                with redirect_stdout(io.StringIO()):
+                    inbox.main(['stop'])
+            finally:
+                with redirect_stdout(io.StringIO()) as out:
+                    inbox.main(['autostart', 'off'])
+            self.assertIn('已取消', out.getvalue())
+            with redirect_stdout(io.StringIO()) as out:
+                inbox.main(['autostart', 'status'])
+            self.assertIn('沒有設定', out.getvalue())
+            with redirect_stdout(io.StringIO()) as out:
+                inbox.main(['autostart', 'off'])
+            self.assertIn('本來就沒有', out.getvalue())
+
 class UpdateScriptFile(unittest.TestCase):
     def test_script_is_ascii_with_crlf(self):
         # 非 ASCII 字在 cmd 裡常變亂碼；換行必須是 CRLF，cmd 才解析得對
