@@ -170,6 +170,23 @@
       .card.report {
         border-left: 3px solid var(--teal);
       }
+      .older {
+        margin-top: 12px;
+      }
+      .older summary {
+        color: var(--fg-3);
+        cursor: pointer;
+        font-size: 13px;
+        padding: 6px 0;
+      }
+      .older-item {
+        border-top: 1px solid var(--line);
+        padding: 10px 0;
+      }
+      .older-item h4 {
+        margin: 4px 0;
+        font-size: 14px;
+      }
       .tag.reply {
         color: var(--blue);
       }
@@ -539,6 +556,8 @@
           (isReply(q) ? " reply" : "") +
           '" data-id="' +
           esc(q.id) +
+          '" data-ids="' +
+          esc([q, ...(q.older || [])].map((x) => x.id).join(" ")) +
           '">' +
           '<div class="meta">' +
           tags.join("") +
@@ -556,7 +575,10 @@
             '<textarea data-text placeholder="' + hint + '">' +
             esc(d.text || "") +
             "</textarea>" +
-            '<div class="row"><button data-dismiss>已讀，刪除</button></div>';
+            (q.older && q.older.length ? olderHtml(q) : "") +
+            '<div class="row"><button data-dismiss>已讀，刪除' +
+            (q.older && q.older.length ? "（含先前 " + q.older.length + " 則）" : "") +
+            "</button></div>";
         } else if (open) {
           if (q.options.length) {
             html +=
@@ -633,13 +655,63 @@
         ? location.hash.slice(1)
         : "ask";
 
+      // 同一個主題的摘要收成一張卡：正面是最新一則，舊的放在 older（新的在前）。
+      // 卡片的位置照最新一則的時間排
+      function groupReports(items) {
+        const groups = new Map();
+        items.forEach((q) => {
+          const key = q.group || q.id;
+          const older = groups.get(key) || [];
+          groups.delete(key); // 重新放進去，順序才會跟著最新一則
+          groups.set(key, [q, ...older]);
+        });
+        return [...groups.values()].map(([head, ...older]) => ({ ...head, older }));
+      }
+
+      const openedGroups = new Set(); // 展開過的主題：重畫之後維持展開
+
+      function olderHtml(q) {
+        // 舊的那幾則如果有還沒送出的意見，輸入框照樣留著、直接展開，不讓寫好的字不見
+        const drafted = q.older.some((o) => (getDraft(o.id).text || "").trim());
+        return (
+          '<details class="older" data-group="' +
+          esc(q.group) +
+          '"' +
+          (drafted || openedGroups.has(q.group) ? " open" : "") +
+          "><summary>同主題先前的 " +
+          q.older.length +
+          " 則</summary>" +
+          q.older
+            .map((o) => {
+              const text = getDraft(o.id).text || "";
+              return (
+                '<div class="older-item" data-id="' +
+                esc(o.id) +
+                '"><div class="meta"><span>' +
+                when(o.created) +
+                "</span></div><h4>" +
+                esc(o.title) +
+                '</h4><div class="body">' +
+                renderBody(o.body) +
+                "</div>" +
+                (text.trim()
+                  ? '<textarea data-text aria-label="對這則的意見">' + esc(text) + "</textarea>"
+                  : "") +
+                "</div>"
+              );
+            })
+            .join("") +
+          "</details>"
+        );
+      }
+
       function sections() {
         const asks = STATE.questions.filter((q) => !isReadOnly(q));
         // 待處理的各頁照時間順序，舊的在上、新的在下；已收起是歷史紀錄，最近的放最上面
         return {
           ask: asks.filter(isOpen).sort(byCreated),
           reply: openOf(isReply).sort(byCreated),
-          report: openOf(isReport).sort(byCreated),
+          report: groupReports(openOf(isReport).sort(byCreated)),
           answered: asks.filter((q) => !q.closed && q.answers.length).sort(byCreated),
           closed: CLOSED ? CLOSED.questions : [], // 服務已排好：最近收起的在前
         };
@@ -996,7 +1068,7 @@
         updateFooter();
       });
       document.addEventListener("input", (e) => {
-        const card = e.target.closest(".card");
+        const card = e.target.closest("[data-id]");
         if (!card || !e.target.matches("[data-text]")) return;
         const d = getDraft(card.dataset.id);
         d.text = e.target.value;
@@ -1059,16 +1131,29 @@
           }
         }, 0);
       });
+      // 只刪畫面上看得到的：打字時會先不重畫，那段時間新進來的摘要還沒顯示，不能一起刪掉
+      function shownIds(cards) {
+        return cards.flatMap((c) => c.dataset.ids.split(" "));
+      }
+
+      document.addEventListener(
+        "toggle",
+        (e) => {
+          const group = e.target.dataset && e.target.dataset.group;
+          if (!group || !e.target.isConnected) return;
+          if (e.target.open) openedGroups.add(group);
+          else openedGroups.delete(group);
+        },
+        true, // toggle 不會往上冒，要在捕獲階段聽
+      );
       document.addEventListener("click", (e) => {
         const dismiss = e.target.closest("[data-dismiss]");
-        if (dismiss) return finishReports([dismiss.closest(".card").dataset.id]);
+        if (dismiss) return finishReports(shownIds([dismiss.closest(".card")]));
         const tab = e.target.closest("[data-tab]");
         if (tab) return selectTab(tab.dataset.tab);
         const all = e.target.closest("[data-dismiss-all]");
         if (all)
-          return finishReports(
-            openOf(all.dataset.dismissAll === "reply" ? isReply : isReport).map((q) => q.id),
-          );
+          return finishReports(shownIds([...document.querySelectorAll("#main .card")]));
         const btn = e.target.closest("[data-send]");
         if (btn) {
           const id = btn.closest(".card").dataset.id;

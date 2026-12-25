@@ -1189,6 +1189,27 @@ class Reports(Base):
             inbox.main(['list'])
         self.assertIn('摘要，未讀', out.getvalue())
 
+    def test_reports_on_the_same_topic_share_a_group(self):
+        def add(title, *extra):
+            with redirect_stdout(io.StringIO()):
+                inbox.main(['report', '--title', title] + list(extra))
+            return inbox.page_state()['questions'][-1]['group']
+        login = add('登入頁改版：審查中')
+        self.assertEqual(add('登入頁改版：完成，已合進 main'), login)  # 沒給主題：看標題「：」前面
+        self.assertNotEqual(add('匯出報表：完成'), login)
+        self.assertNotEqual(add('登入頁改版：完成', '--from', '別的來源'), login)
+        self.assertNotEqual(add('完成：登入頁'), add('完成：匯出報表'))  # 狀態字眼不是主題
+        self.assertNotEqual(add('10:30 的備份好了'), add('10:45 的備份好了'))  # 時間裡的冒號不算
+        line = add('改名前', '--topic', 'L07')
+        self.assertEqual(add('改名後：完成', '--topic', ' l07 '), line)
+        self.assertNotEqual(add('改名後：完成', '--topic', 'L08'), line)
+        self.ask('--title', '題目')
+        self.assertNotIn('group', inbox.page_state()['questions'][-1])
+        reports = [q for q in inbox.build_state()['questions'] if q['kind'] == 'report']
+        text = inbox.notify_text([q for q in reports if q.get('topic')],
+                                 {'wait_seconds': 1800, 'url': ''}, time.time())
+        self.assertIn('完成摘要 2 則', text)  # 三則、兩個主題
+
     def test_dismiss_deletes_report_at_once_and_tells_the_agent_nothing(self):
         keep, gone = self.report('留著的'), self.report('要刪的')
         port = self.start(token='tok')

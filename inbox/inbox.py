@@ -11,6 +11,7 @@ import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -468,6 +469,29 @@ def build_state(events=None):
     return {'questions': items}
 
 
+# 這些字放在標題的「：」前面時只是說明狀態，不是主題，不能拿來分組
+STATUS_WORDS = {'完成', '已完成', '更新', '進度', '進度更新', '狀態', '狀態更新', '最新狀態', '摘要', '完成摘要',
+                '報告', '回報', '通知', '結果', '放棄', '擱置', '暫停', '修正', '補充',
+                'done', 'update', 'status', 'report', 'summary', 'progress', 'fix', 'fixed', 'result'}
+
+
+def topic_of(q):
+    """這則摘要講的是哪個主題。agent 有給 --topic 就用它；沒給就取標題「：」前面那段
+    （慣例是「登入頁改版：完成，已合進 main」），都沒有就用整個標題。"""
+    topic = q.get('topic')
+    if not (isinstance(topic, str) and topic.strip()):
+        title = str(q.get('title') or '')
+        head = re.split(r'：|:\s', title, maxsplit=1)[0]
+        topic = title if not head.strip() or head.strip().casefold() in STATUS_WORDS else head
+    return ' '.join(topic.split()).casefold()
+
+
+def report_group(q):
+    """同一個專案、同一個來源、同一個主題的摘要算同一組，網頁上收成一張卡。"""
+    raw = json.dumps([q.get('project') or '', q.get('from') or '', topic_of(q)], ensure_ascii=False)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+
+
 CLOSED_PAGE = 100  # 「已收起」分頁一次給最近幾題
 
 
@@ -478,7 +502,8 @@ def page_state():
     網路慢時每次都逾時。收起的題目改成點開「已收起」分頁時才另外拿（closed_state）。
     """
     items = build_state()['questions']
-    pending = [q for q in items if not q['closed']]
+    pending = [dict(q, group=report_group(q)) if q.get('kind') == 'report' else q
+               for q in items if not q['closed']]
     # 完成摘要、回覆收起後就等著被刪，「已收起」分頁不列它們，數量也不算
     closed = sum(1 for q in items if q['closed'] and not is_read_only(q))
     return {'questions': pending, 'closed_count': closed}
@@ -843,7 +868,7 @@ def notify_text(batch, settings, now):
     """推到 LINE 的那段字：只有各分頁的數量、最早一則的時間和網址，不帶題目標題、內容與 token。"""
     asks = sum(1 for q in batch if q.get('kind', 'ask') in ('ask', 'info'))
     replies = sum(1 for q in batch if q.get('kind') == 'reply')
-    reports = sum(1 for q in batch if q.get('kind') == 'report')
+    reports = len({report_group(q) for q in batch if q.get('kind') == 'report'})  # 同主題算一則，和網頁的數字一致
     parts = []
     if asks:
         parts.append('待回答 %d 題' % asks)
@@ -1527,6 +1552,8 @@ def post(kind, args, options=(), deadline=''):
          'from': args.source or os.path.basename(project_of(os.getcwd())),
          'project': project_of(os.getcwd()), 'session': os.environ.get('CLAUDE_CODE_SESSION_ID', ''),
          'created': now_iso()}
+    if getattr(args, 'topic', None):
+        q['topic'] = args.topic
     write_json(home() / 'questions' / (q['id'] + '.json'), q)
     revive_session(q['session'])
     config = load_config()
@@ -1803,6 +1830,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_ask)
     p = sub.add_parser('report', help='放一則完成摘要，使用者讀完就刪')
     p.add_argument('--title', required=True)
+    p.add_argument('--topic', help='主題代號，同一件事每次都用同一個；同主題的摘要在網頁上收成一張卡')
     p.add_argument('--body')
     p.add_argument('--body-file')
     p.add_argument('--from', dest='source', help='顯示的來源名稱，預設是專案資料夾名')
