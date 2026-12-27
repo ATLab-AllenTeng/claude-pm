@@ -187,6 +187,9 @@
         margin: 4px 0;
         font-size: 14px;
       }
+      .tag.updated {
+        color: var(--amber);
+      }
       .tag.reply {
         color: var(--blue);
       }
@@ -542,6 +545,8 @@
           '<span class="tag">' + esc(q.from) + "</span>",
           "<span>" + when(q.created) + "</span>",
         ];
+        if (q.updated)
+          tags.push('<span class="tag updated">已更新 ' + when(q.updated) + "</span>");
         if (q.kind === "info") tags.push('<span class="tag info">知會</span>');
         if (isReport(q)) tags.push('<span class="tag report">完成摘要</span>');
         if (isReply(q)) tags.push('<span class="tag reply">回覆你的問題</span>');
@@ -717,7 +722,23 @@
         };
       }
 
+      // 畫面上目前這一版的版次。送出時一起帶去，內容剛被 agent 改過的話服務會擋下來
+      let shownRev = {};
+
+      // agent 換過選項：之前勾的可能已經不是同一個意思，清掉；寫的字留著
+      function dropStaleChoices() {
+        STATE.questions.forEach((q) => {
+          const d = getDraft(q.id);
+          if (d.choice && (d.choiceRev || 0) < (q.options_rev || 0)) {
+            delete d.choice;
+            setDraft(q.id, d);
+          }
+        });
+      }
+
       function render() {
+        shownRev = Object.fromEntries(STATE.questions.map((q) => [q.id, q.rev || 0]));
+        dropStaleChoices();
         const s = sections();
         $("count").innerHTML = "待你回 <b>" + s.ask.length + "</b> 題";
         // 前三頁是要你處理的，有東西就把數字標亮
@@ -987,6 +1008,7 @@
             question_id: id,
             choice: q.kind === "info" ? "ack" : d.choice || "",
             text: d.text || "",
+            rev: shownRev[id],
           };
         });
         $("err").textContent = "";
@@ -1047,10 +1069,11 @@
                 question_id: id,
                 choice: "ack",
                 text: text(id),
+                rev: shownRev[id],
               })),
             });
           if (!failure && plain.length)
-            failure = await post("/api/dismiss", { ids: plain });
+            failure = await post("/api/dismiss", { ids: plain, revs: shownRev });
           if (!failure)
             ids.forEach((id) => localStorage.removeItem(draftKey(id)));
         } catch (e) {
@@ -1064,6 +1087,7 @@
         if (!card || e.target.type !== "radio") return;
         const d = getDraft(card.dataset.id);
         d.choice = e.target.value;
+        d.choiceRev = shownRev[card.dataset.id] || 0;
         setDraft(card.dataset.id, d);
         updateFooter();
       });

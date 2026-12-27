@@ -124,6 +124,7 @@ inbox reply --title "收件匣重開機會不見嗎？" --body "不會，資料�
 不需要問我的事，照原本的規則自己決定，不要因為有收件匣就多問。
 一件事做完，用 `inbox report` 放一則完成摘要：做了什麼、結果在哪、驗證到哪。
 我在對話裡問你問題時，除了在對話裡回答，也用 `inbox reply` 放一份完整的回答進收件匣。
+我在對話裡補充或更正收件匣裡還在的東西時，用 `inbox edit <題號>` 改原本那一則，不要另外放新的。
 ```
 
 沒有自己的規則也沒關係，直接用預設就行。
@@ -204,6 +205,8 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `inbox wait [--timeout 秒]` | 等到有新回覆才結束（預設等 1800 秒） |
 | `inbox take` | 馬上取出這個對話的新回覆 |
 | `inbox watch [--max-seconds 秒]` | 給 `Stop` hook 用：在背景等這個對話的新回覆，有就以 exit code 2 叫醒它 |
+| `inbox edit <題號> [--title ...] [--body ...] [--option ...]` | 就地修改還沒回答、還沒讀完的一則，沒給的欄位不動。網頁標「已更新」，你寫到一半的字會留著，不會再發 LINE |
+| `inbox show <題號>` | 印出一則目前的完整內容 |
 | `inbox close <題號>...` | 把處理完的題目收起來 |
 | `inbox list [--all]` | 列出題目與摘要 |
 | `inbox url` | 印出帶 token 的網址 |
