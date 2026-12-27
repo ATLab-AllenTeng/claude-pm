@@ -708,11 +708,20 @@ def auto_prune(days):
         time.sleep(PRUNE_EVERY_SECONDS)
 
 
+def check_revision(q, shown):
+    """shown 是使用者畫面上那一版的版次。送出的當下內容已經被 inbox edit 改過，就不收：
+    他看到的和現在的不是同一份。沒帶版次的（舊網頁）照收。"""
+    if shown is not None and shown != q.get('rev', 0):
+        raise ValueError('「%s」剛剛被更新過，請看過新內容再送一次' % q.get('title', ''))
+
+
 def validate_dismissal(payload, questions):
     """使用者要直接刪掉的完成摘要。回傳確實存在、可以刪的題號；已經不在的略過（重複按不算錯）。"""
     ids = payload.get('ids') if isinstance(payload, dict) else None
     if not isinstance(ids, list) or not ids or len(ids) > 500:
         raise ValueError('ids 必須是非空陣列')
+    revs = payload.get('revs')
+    revs = revs if isinstance(revs, dict) else {}
     found = []
     for qid in ids:
         if not isinstance(qid, str):
@@ -722,6 +731,7 @@ def validate_dismissal(payload, questions):
             continue
         if not is_read_only(q):
             raise ValueError('只有完成摘要和回覆可以直接刪除；題目要回答，或由 agent 收起')
+        check_revision(q, revs.get(qid))
         found.append(qid)
     return found
 
@@ -741,6 +751,7 @@ def validate_answers(payload, questions):
             raise ValueError('這題已經收起來了')
         if q.get('answers') or q['id'] in seen:
             raise ValueError('這題已經回答過了')
+        check_revision(q, item.get('rev'))
         seen.add(q['id'])
         choice = item.get('choice') or ''
         text = item.get('text') or ''
@@ -1520,16 +1531,21 @@ def ensure_server(config):
 
 # ---------- 指令 ----------
 
-def cmd_ask(args):
+def parse_options(raws, recommend):
     options = []
-    for raw in args.option or []:
+    for raw in raws or []:
         key, sep, label = raw.partition('=')
         if not sep or not key.strip() or not label.strip():
             sys.exit('選項格式是 A=說明文字：' + raw)
         options.append({'key': key.strip(), 'label': label.strip(),
-                        'recommended': key.strip() == args.recommend})
-    if args.recommend and not any(o['recommended'] for o in options):
+                        'recommended': key.strip() == recommend})
+    if recommend and not any(o['recommended'] for o in options):
         sys.exit('--recommend 指的選項不存在')
+    return options
+
+
+def cmd_ask(args):
+    options = parse_options(args.option, args.recommend)
     post('info' if args.info else 'ask', args, options=options, deadline=args.deadline or '')
 
 
@@ -1561,6 +1577,78 @@ def post(kind, args, options=(), deadline=''):
     print('已放進收件匣：%s' % q['id'])
     print('網址：' + page_url(config) if up else '服務沒起來，請看 %s' % (home() / 'server.log'))
     warn_exposure(config)
+
+
+def edited(q, args):
+    """把 inbox edit 的參數套到題目上，回傳新的題目；沒有任何實際改變就回傳 None。"""
+    new = dict(q)
+    if args.title is not None:
+        if not args.title.strip():
+            sys.exit('標題不能是空的')
+        new['title'] = args.title
+    if args.body_file:
+        new['body'] = Path(args.body_file).read_text(encoding='utf-8-sig')
+    elif args.body is not None:
+        new['body'] = args.body
+    if (args.option or args.recommend or args.deadline is not None) and q.get('kind', 'ask') != 'ask':
+        sys.exit('只有要使用者決定的題目才有選項、推薦和期限')
+    if args.topic is not None:
+        if q.get('kind') != 'report':
+            sys.exit('只有完成摘要才有主題')
+        new['topic'] = args.topic
+    if args.deadline is not None:
+        new['deadline'] = args.deadline
+    if args.option:
+        new['options'] = parse_options(args.option, args.recommend)
+    elif args.recommend:
+        new['options'] = parse_options(['%s=%s' % (o['key'], o['label']) for o in q.get('options', [])],
+                                       args.recommend)
+    if new == q:
+        return None
+    new['rev'] = q.get('rev', 0) + 1
+    new['updated'] = now_iso()
+    choices = [[(o['key'], o['label']) for o in x.get('options', [])] for x in (q, new)]
+    if choices[0] != choices[1]:
+        new['options_rev'] = new['rev']  # 選項換過了：網頁看到這個會清掉之前勾的
+    return new
+
+
+def cmd_edit(args):
+    """就地修改還在等使用者的一則：編號、位置、出題的對話都不變，也不會再發 LINE。"""
+    path = home() / 'questions' / (args.id + '.json')
+    with EventLog() as log:  # 和收答案同一把鎖：不會一邊改、一邊收到對舊版的回答
+        state = {q['id']: q for q in build_state(log.read())['questions']}.get(args.id)
+        if not state:
+            sys.exit('找不到：%s（使用者可能已經讀完刪掉了）' % args.id)
+        if state['answers']:
+            sys.exit('使用者已經回答這則，不能再改。需要的話另外放一則新的。')
+        if state['closed']:
+            sys.exit('這則已經收起來了，不能再改。需要的話另外放一則新的。')
+        new = edited(json.loads(path.read_text(encoding='utf-8')), args)
+        if new:
+            stat = path.stat()
+            write_json(path, new)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # 排序看修改時間，改內容不換位置
+    config = load_config()
+    up = ensure_server(config)
+    print('已更新：%s' % args.id if new else '內容和原本一樣，沒有更新：%s' % args.id)
+    print('網址：' + page_url(config) if up else '服務沒起來，請看 %s' % (home() / 'server.log'))
+
+
+def cmd_show(args):
+    """印出一則目前的完整內容，修改之前先看。"""
+    q = {x['id']: x for x in load_questions()}.get(args.id)
+    if not q:
+        sys.exit('找不到：' + args.id)
+    print('標題：' + q['title'])
+    if q.get('topic'):
+        print('主題：' + q['topic'])
+    if q.get('deadline'):
+        print('期限：' + q['deadline'])
+    for o in q.get('options', []):
+        print('選項：%s=%s%s' % (o['key'], o['label'], '（推薦）' if o.get('recommended') else ''))
+    print()
+    print(q.get('body', ''))
 
 
 def cmd_close(args):
@@ -1841,6 +1929,19 @@ def main(argv=None):
     p.add_argument('--body-file')
     p.add_argument('--from', dest='source', help='顯示的來源名稱，預設是專案資料夾名')
     p.set_defaults(func=cmd_reply)
+    p = sub.add_parser('edit', help='就地修改還沒回答、還沒讀完的一則；沒給的欄位不動')
+    p.add_argument('id')
+    p.add_argument('--title')
+    p.add_argument('--body', help='換掉整段內文')
+    p.add_argument('--body-file')
+    p.add_argument('--option', action='append', help='A=說明，可重複；給了就換掉全部選項')
+    p.add_argument('--recommend', help='推薦的選項代號')
+    p.add_argument('--deadline', help='給空字串就是拿掉期限')
+    p.add_argument('--topic', help='完成摘要的主題代號')
+    p.set_defaults(func=cmd_edit)
+    p = sub.add_parser('show', help='印出一則目前的完整內容')
+    p.add_argument('id')
+    p.set_defaults(func=cmd_show)
     p = sub.add_parser('take', help='取出這個 session 的新回覆')
     p.set_defaults(func=cmd_take)
     p = sub.add_parser('wait', help='等到有新回覆才結束')

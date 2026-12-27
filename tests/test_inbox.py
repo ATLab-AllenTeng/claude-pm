@@ -1167,6 +1167,76 @@ class Server(Base):
         self.assertIn('?t=' + config['token'], inbox.page_url(config))
 
 
+class Editing(Base):
+    start = Server.start
+    req = Server.req
+
+    def edit(self, *argv):
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['edit'] + list(argv))
+        return out.getvalue()
+
+    def get(self, qid):
+        return {q['id']: q for q in inbox.load_questions()}[qid]
+
+    def test_edit_changes_only_given_fields_and_keeps_place(self):
+        first = self.ask('--title', '舊標題', '--body', '舊內文', '--option', 'A=甲', '--option', 'B=乙',
+                         '--recommend', 'A', '--deadline', '今天')
+        second = self.ask('--title', '第二題')
+        before = self.get(first)
+        self.assertIn('已更新：' + first, self.edit(first, '--body', '新內文'))
+        q = self.get(first)
+        self.assertEqual((q['title'], q['body'], q['options'], q['deadline']),
+                         ('舊標題', '新內文', before['options'], '今天'))
+        self.assertEqual((q['created'], q['session'], q['rev']), (before['created'], before['session'], 1))
+        self.assertNotIn('options_rev', q)
+        self.assertEqual([x['id'] for x in inbox.load_questions()], [first, second])  # 位置不變
+        self.assertIn('沒有更新', self.edit(first, '--body', '新內文'))
+        self.assertEqual(self.get(first)['rev'], 1)
+        self.edit(first, '--recommend', 'B', '--deadline', '')
+        q = self.get(first)
+        self.assertEqual(([o['recommended'] for o in q['options']], q['deadline']), ([False, True], ''))
+        self.assertNotIn('options_rev', q)  # 只換推薦，選項的意思沒變
+        self.edit(first, '--option', 'A=別的意思')
+        self.assertEqual((self.get(first)['options_rev'], len(self.get(first)['options'])), (3, 1))
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['show', first])
+        self.assertIn('新內文', out.getvalue())
+        self.assertIn('選項：A=別的意思', out.getvalue())
+
+    def test_edit_refuses_answered_closed_missing_and_wrong_fields(self):
+        answered = self.ask('--title', 't', '--option', 'A=甲')
+        self.answer(answered)
+        closed = self.ask('--title', 't')
+        with redirect_stdout(io.StringIO()):
+            inbox.main(['close', closed])
+        info = self.ask('--info', '--title', 't')
+        plain = self.ask('--title', 't', '--option', 'A=甲')
+        for argv, why in (([answered, '--title', 'x'], '已經回答'), ([closed, '--title', 'x'], '已經收起'),
+                          (['q-nope', '--title', 'x'], '找不到'), ([info, '--option', 'A=甲'], '只有要使用者決定'),
+                          ([plain, '--topic', 'x'], '只有完成摘要'), ([plain, '--title', ' '], '不能是空的'),
+                          ([plain, '--recommend', 'Z'], '不存在')):
+            with self.assertRaises(SystemExit) as caught:
+                self.edit(*argv)
+            self.assertIn(why, str(caught.exception.code))
+
+    def test_answer_or_dismissal_of_an_outdated_version_is_refused(self):
+        qid = self.ask('--title', 't', '--option', 'A=甲')
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['report', '--title', '摘要'])
+        rid = out.getvalue().split('已放進收件匣：')[1].split()[0]
+        port = self.start()
+        self.edit(qid, '--option', 'A=反過來')
+        self.edit(rid, '--body', '更正')
+        old = {'question_id': qid, 'choice': 'A', 'rev': 0}
+        code, body = self.req(port, '/api/answer', {'answers': [old]})
+        self.assertEqual(code, 400)
+        self.assertIn('剛剛被更新過', body)
+        self.assertEqual(self.req(port, '/api/dismiss', {'ids': [rid], 'revs': {rid: 0}})[0], 400)
+        self.assertEqual(self.req(port, '/api/answer', {'answers': [dict(old, rev=1)]})[0], 200)
+        self.assertEqual(self.req(port, '/api/dismiss', {'ids': [rid], 'revs': {rid: 1}})[0], 200)
+
+
 class Reports(Base):
     start = Server.start
     req = Server.req
