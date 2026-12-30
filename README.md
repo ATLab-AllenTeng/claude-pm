@@ -207,6 +207,7 @@ python3 /path/to/claude-pm/inbox/inbox.py ask --title "..." --option "A=..." --o
 | `inbox watch [--max-seconds 秒]` | 給 `Stop` hook 用：在背景等這個對話的新回覆，有就以 exit code 2 叫醒它 |
 | `inbox edit <題號> [--title ...] [--body ...] [--option ...]` | 就地修改還沒回答、還沒讀完的一則，沒給的欄位不動。網頁標「已更新」，你寫到一半的字會留著，不會再發 LINE |
 | `inbox show <題號>` | 印出一則目前的完整內容 |
+| `inbox recent [--count N] [--all]` | 最近已經交給 agent 的回覆原文（留 200 則）。懷疑回覆沒收到時查 |
 | `inbox close <題號>...` | 把處理完的題目收起來 |
 | `inbox list [--all]` | 列出題目與摘要 |
 | `inbox url` | 印出帶 token 的網址 |

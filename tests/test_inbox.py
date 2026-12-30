@@ -348,6 +348,65 @@ class EntryPoints(Base):
         self.assertIn('問題標題', listed.stdout.decode('utf-8'))
 
 
+class SubagentsAndCost(Base):
+    def hook(self, **data):
+        stdin = io.StringIO(json.dumps(dict({'session_id': 'sess-1', 'cwd': str(self.project)}, **data)))
+        with mock.patch.object(sys, 'stdin', stdin), redirect_stdout(io.StringIO()) as out:
+            inbox.main(['hook'])
+        return out.getvalue()
+
+    def test_subagent_and_compaction_never_take_the_reply(self):
+        qid = self.ask('--title', '要哪個？', '--option', 'A=甲')
+        self.answer(qid, text='原話')
+        for event in ({'hook_event_name': 'SessionStart', 'source': 'compact', 'agent_id': 'a1'},
+                      {'hook_event_name': 'UserPromptSubmit', 'agent_id': 'a1'},
+                      {'hook_event_name': 'SessionStart', 'source': 'compact'}):
+            self.assertEqual(self.hook(**event), '', event)
+        self.hook(hook_event_name='SessionEnd', agent_id='a1')
+        self.assertFalse(inbox.session_ended('sess-1'))  # 子代理結束不等於對話結束
+        self.assertIn('原話', self.hook(hook_event_name='UserPromptSubmit'))
+
+    def test_recent_keeps_the_text_after_the_item_is_deleted(self):
+        with redirect_stdout(io.StringIO()) as out:
+            inbox.main(['reply', '--title', '他問的事'])
+        rid = out.getvalue().split('已放進收件匣：')[1].split()[0]
+        self.answer(rid, choice='', text='我的追問')
+        self.hook(hook_event_name='UserPromptSubmit')
+        self.assertEqual(inbox.load_questions(), [])
+        for argv, found in ((['recent', '--all'], True), (['take'], False)):
+            with redirect_stdout(io.StringIO()) as out:
+                inbox.main(argv)
+            self.assertEqual('我的追問' in out.getvalue(), found, argv)
+
+    def test_idle_watch_opens_no_question_files_and_skips_settled_ones(self):
+        done = [self.ask('--title', '舊題 %d' % i) for i in range(5)]
+        with redirect_stdout(io.StringIO()):
+            inbox.main(['close'] + done)
+        self.ask('--title', '還在等')
+        inbox.QUESTION_CACHE.clear()
+        opened, rounds, real = [], [], json.load
+
+        def sleep(_):
+            rounds.append(len(opened))
+            if len(rounds) == 20:
+                inbox.mark_ended('sess-1')
+        payload = json.dumps({'hook_event_name': 'Stop', 'session_id': 'sess-1', 'cwd': str(self.project)})
+        with mock.patch('sys.stdin', io.StringIO(payload)), mock.patch.object(inbox.time, 'sleep', sleep), \
+                mock.patch.object(inbox.json, 'load', lambda fh: opened.append(1) or real(fh)), \
+                mock.patch.object(inbox, 'build_state', wraps=inbox.build_state) as built:
+            inbox.main(['watch'])
+        self.assertEqual((rounds[0], rounds[-1]), (1, 1))  # 只開還在等的那一題，之後都不開
+        self.assertEqual(built.call_count, 2)
+
+    def test_cache_sees_edits_of_the_same_length(self):
+        qid = self.ask('--title', 't', '--body', '甲甲')
+        inbox.load_questions()
+        for body in ('乙乙', '丙丙'):
+            with redirect_stdout(io.StringIO()):
+                inbox.main(['edit', qid, '--body', body])
+            self.assertEqual(inbox.load_questions()[0]['body'], body)
+
+
 class Watch(Base):
     """Stop hook（asyncRewake）用的 inbox watch：有自己的新回覆就 exit 2 叫醒，否則安靜結束。"""
 
