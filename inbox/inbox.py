@@ -40,6 +40,8 @@ DEFAULT_PORT = 7799
 MAX_BODY = 64 * 1024
 MAX_TEXT = 4000
 IDLE_CHECK_SECONDS = 60
+DELIVERED_KEEP = 200  # inbox recent 留最近幾則已交付的回覆
+WAIT_RECHECK_SECONDS = 30  # inbox wait 在事件檔沒變時，多久仍重看一次（別的對話結束、逾時接手不會動到事件檔）
 WATCH_POLL_SECONDS = 3  # inbox watch 多久看一次有沒有新回覆
 KEEP_DAYS = 30  # 收起的題目留幾天（config 的 keep_days 可改，0 是不自動清）
 PRUNE_EVERY_SECONDS = 24 * 3600
@@ -377,18 +379,51 @@ def takeover_seconds():
 
 # ---------- 題目與事件 ----------
 
-def load_questions():
+def file_sig(path):
+    """檔案有沒有變過的記號：不用打開檔案。不存在回 None。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+QUESTION_CACHE = {}  # 檔名 -> (記號, 題目)：服務和等待程式會一直重讀，沒變過的檔不再打開
+
+
+def load_questions(skip=()):
     """所有題目與摘要，照放進收件匣的先後排序。
 
-    題號裡的時間只到秒，同一秒放進來的幾則光看題號分不出先後；題目檔寫入後就不再改，
-    所以用檔案的修改時間排，題號只在時間完全相同時當備援。
+    題號裡的時間只到秒，同一秒放進來的幾則光看題號分不出先後，所以用檔案的修改時間排，
+    題號只在時間完全相同時當備援。skip 是不需要的題號，連檔案都不打開（題號就是檔名）。
+    回傳的題目是快取裡的那一份，呼叫端不要直接改它。
     """
     found = []
-    for path in (home() / 'questions').glob('*.json'):
+    seen = set()
+    folder = str(home() / 'questions')
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.name.endswith('.json'):
+            continue
+        seen.add(entry.path)
+        if entry.name[:-5] in skip:
+            continue
         try:
-            found.append((path.stat().st_mtime_ns, path.name, json.loads(path.read_text(encoding='utf-8'))))
+            st = entry.stat()  # Windows 上這是列目錄時就拿到的，不用開檔
+            sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            cached = QUESTION_CACHE.get(entry.path)
+            if not cached or cached[0] != sig:
+                with open(entry.path, encoding='utf-8') as fh:
+                    cached = (sig, json.load(fh))
+                QUESTION_CACHE[entry.path] = cached
+            found.append((st.st_mtime_ns, entry.name, cached[1]))
         except (OSError, ValueError):
             continue
+    for path in [p for p in list(QUESTION_CACHE) if p not in seen]:
+        QUESTION_CACHE.pop(path, None)
     return [item for _, _, item in sorted(found, key=lambda t: (t[0], t[1]))]
 
 
@@ -442,18 +477,46 @@ class EventLog:
         self.append(events)
 
 
+EVENTS_CACHE = {}  # 路徑 -> (記號, 事件)
+
+
 def read_events():
-    if not events_path().exists():
+    """全部事件。檔案沒變過就用上次解析好的；回傳的清單不要直接改。"""
+    path = str(events_path())
+    sig = file_sig(path)
+    if sig is None:
         return []
+    cached = EVENTS_CACHE.get(path)
+    if cached and cached[0] == sig:
+        return cached[1]
     with EventLog() as log:
-        return log.read()
+        events = log.read()
+        sig = file_sig(path)  # 在鎖裡再拿一次：和剛讀到的內容是同一版
+    EVENTS_CACHE[path] = (sig, events)
+    return events
 
 
-def build_state(events=None):
-    questions = {q['id']: dict(q, answers=[], closed=False) for q in load_questions()}
-    delivered = set()
+def settled_ids(events):
+    """已經收起、回答也都送到的題號：不會再有東西要交給 agent。"""
+    closed, delivered, pending = set(), set(), set()
+    for e in events:
+        if e.get('kind') == 'closed':
+            closed.add(e.get('question_id'))
+        elif e.get('kind') == 'delivered':
+            delivered.add(e.get('ref'))
+    for e in events:
+        if e.get('kind') == 'answer' and e.get('event_id') not in delivered:
+            pending.add(e.get('question_id'))
+    return closed - pending
+
+
+def build_state(events=None, active_only=False):
+    """active_only：略過已經了結的題目。只想知道有什麼要交給 agent 時用，不必打開幾百個舊檔。"""
     if events is None:
         events = read_events()
+    skip = settled_ids(events) if active_only else ()
+    questions = {q['id']: dict(q, answers=[], closed=False) for q in load_questions(skip)}
+    delivered = set()
     for e in events:
         if e.get('kind') == 'delivered':
             delivered.add(e.get('ref'))
@@ -561,7 +624,7 @@ def deliverable(session_id, cwd, events=None, project=None):
     now = time.time()
     limit = takeover_seconds()
     out = []
-    for q in build_state(events)['questions']:
+    for q in build_state(events, active_only=True)['questions']:
         asker = q.get('session')
         own = bool(asker) and asker == session_id  # 出題的就是這個 session：不管現在在哪個資料夾
         if not own and not same_project(q.get('project'), project):
@@ -612,6 +675,26 @@ def emit_answers(pairs):
     sys.stdout.flush()
 
 
+def delivered_path():
+    return home() / 'delivered.json'
+
+
+def remember_delivered(session_id, pairs):
+    """留一份交出去的原文。摘要和回覆的意見一送達就連同紀錄刪掉，萬一 agent 沒看到，要有地方找回來。
+    要在 EventLog 的鎖裡呼叫。"""
+    try:
+        try:
+            kept = json.loads(delivered_path().read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            kept = []
+        kept = kept if isinstance(kept, list) else []
+        kept += [{'at': now_iso(), 'session': session_id, 'project': q.get('project'), 'id': q['id'],
+                  'text': '\n'.join(format_answers([(q, a)]).split('\n')[2:-2])} for q, a in pairs]
+        write_json(delivered_path(), kept[-DELIVERED_KEEP:])
+    except OSError:
+        pass  # 記不下來不該擋住交付
+
+
 def take(session_id, cwd, emit=None, project=None):
     """取出回答並標成已送達；同一把鎖裡做，兩個 session 不會拿到同一則。
 
@@ -622,6 +705,8 @@ def take(session_id, cwd, emit=None, project=None):
         pairs = deliverable(session_id, cwd, log.read(), project)
         if pairs and emit:
             emit(pairs)
+        if pairs:
+            remember_delivered(session_id, pairs)
         log.append([{'event_id': str(uuid.uuid4()), 'kind': 'delivered', 'ref': a['event_id'],
                      'session': session_id, 'at': now_iso()} for _, a in pairs])
         # 完成摘要讀完就不留：意見已經交給 agent，這則摘要連同紀錄一起刪掉
@@ -1170,6 +1255,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/':
             if self.check(api=False):
                 self.send_page()
+        elif path == '/api/health':  # 給 inbox 指令確認服務活著：不讀題目，機器再忙也回得快
+            if self.check(api=True):
+                self.send_text(200, json.dumps({'inbox': True, 'version': plugin_version()}), 'application/json')
         elif path in ('/api/state', '/api/closed'):
             if self.check(api=True):
                 if path == '/api/state':
@@ -1484,16 +1572,26 @@ def cmd_autostart(args):
 
 
 def server_alive(config):
+    import urllib.error
     import urllib.request
     host = 'localhost' if is_loopback(config['host']) else config['host']
-    req = urllib.request.Request('http://%s:%s/api/state' % (host, config['port']),
-                                 headers={'X-Inbox-Token': config.get('token', '')})
-    try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            body = json.loads(resp.read().decode('utf-8'))
-            return resp.status == 200 and isinstance(body, dict) and 'questions' in body
-    except Exception:
-        return False
+    # 舊版服務沒有 /api/health，回 404 時改問 /api/state
+    for path, key in (('/api/health', 'inbox'), ('/api/state', 'questions')):
+        req = urllib.request.Request('http://%s:%s%s' % (host, config['port'], path),
+                                     headers={'X-Inbox-Token': config.get('token', '')})
+        try:
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                body = json.loads(resp.read().decode('utf-8'))
+                return resp.status == 200 and isinstance(body, dict) and key in body
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                return False
+        except Exception:
+            return False
+    return False
+
+
+SERVER_SLOW = '內容已經放好了，但網頁服務還沒回應（機器忙時可能只是慢，稍後跑 inbox url 再試）；記錄在 %s'
 
 
 def ensure_server(config):
@@ -1575,7 +1673,7 @@ def post(kind, args, options=(), deadline=''):
     config = load_config()
     up = ensure_server(config)
     print('已放進收件匣：%s' % q['id'])
-    print('網址：' + page_url(config) if up else '服務沒起來，請看 %s' % (home() / 'server.log'))
+    print('網址：' + page_url(config) if up else SERVER_SLOW % (home() / 'server.log'))
     warn_exposure(config)
 
 
@@ -1628,11 +1726,12 @@ def cmd_edit(args):
         if new:
             stat = path.stat()
             write_json(path, new)
-            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # 排序看修改時間，改內容不換位置
+            # 排序看修改時間，改內容不換位置；只往後挪 1 微秒，讓快取看得出檔案變過
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000))
     config = load_config()
     up = ensure_server(config)
     print('已更新：%s' % args.id if new else '內容和原本一樣，沒有更新：%s' % args.id)
-    print('網址：' + page_url(config) if up else '服務沒起來，請看 %s' % (home() / 'server.log'))
+    print('網址：' + page_url(config) if up else SERVER_SLOW % (home() / 'server.log'))
 
 
 def cmd_show(args):
@@ -1669,18 +1768,38 @@ def cmd_take(args):
         print('收件匣：沒有新的回覆。')
 
 
+def cmd_recent(args):
+    """印出最近已經交給 agent 的回覆原文：懷疑有回覆沒收到時用。只讀，不會再交付一次。"""
+    try:
+        kept = json.loads(delivered_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        kept = []
+    project = project_of(os.getcwd())
+    kept = [r for r in kept if args.all or same_project(r.get('project'), project)][-args.count:]
+    if not kept:
+        print('最近沒有交付過的回覆。')
+    for r in kept:
+        print('%s  交給對話 %s' % (r['at'], (r.get('session') or '?')[:8]))
+        print(r['text'] + '\n')
+
+
 def cmd_wait(args):
     deadline = time.time() + args.timeout
     session = os.environ.get('CLAUDE_CODE_SESSION_ID', '')
     cwd = os.getcwd()
     project = project_of(cwd)  # 只問 git 一次，不要每 3 秒起一個行程
+    checked = None  # 上次看的時候事件檔的記號與時間
     while time.time() < deadline:
         if session_ended(session):  # 對話關掉後殘留的 wait：別把回答拿去印給沒人看的地方
             print('收件匣：這個對話已經結束，不再等回覆。')
             sys.exit(3)
         touch_session(session)
-        if deliverable(session, cwd, project=project) and take(session, cwd, emit=emit_answers, project=project):
-            return
+        sig = file_sig(events_path())
+        if checked is None or sig != checked[0] or time.time() - checked[1] > WAIT_RECHECK_SECONDS:
+            checked = (sig, time.time())
+            if deliverable(session, cwd, project=project) and \
+                    take(session, cwd, emit=emit_answers, project=project):
+                return
         time.sleep(3)
     print('收件匣：等了 %d 秒沒有新回覆。' % args.timeout)
     sys.exit(2)
@@ -1699,11 +1818,15 @@ def read_hook_input():
 def cmd_hook(args):
     """給 Claude Code hook 用：stdin 是 hook 的 JSON，stdout 會進 agent 的上下文。"""
     data = read_hook_input()
+    if data.get('agent_id'):
+        return  # 子代理裡觸發的：它和主對話同一個 session_id，但回覆是給主對話的，不能讓它收走
     session = data.get('session_id', '')
     if data.get('hook_event_name') == 'SessionEnd':
         mark_ended(session)  # 只記下它結束了；這時印出來的東西 agent 已經看不到，不能把回答交給它
         return
     revive_session(session)
+    if data.get('hook_event_name') == 'SessionStart' and data.get('source') == 'compact':
+        return  # 壓縮上下文時不交付：子代理壓縮也會觸發。主對話停下時或下一次輸入時會拿到，不會少
     take(session, data.get('cwd') or os.getcwd(), emit=emit_answers)
 
 
@@ -1733,16 +1856,14 @@ def remember_woken(session_id, answer_ids):
         pass
 
 
-def has_open_items(session_id, events=None):
-    """這個 session 出的題目裡，還有在等使用者回答、或回答還沒送到的嗎？"""
-    return any(q.get('session') == session_id and not q['closed']
-               and (not q['answers'] or any(not a['delivered'] for a in q['answers']))
-               for q in build_state(events)['questions'])
-
-
-def own_deliverable(session_id, cwd, project=None):
-    """只看這個 session 自己出的題目的新回覆：交接給別人的回答不叫醒它，免得同專案每個對話都被叫醒。"""
-    return [(q, a) for q, a in deliverable(session_id, cwd, project=project) if q.get('session') == session_id]
+def own_status(session_id):
+    """只看這個 session 自己出的題目，回傳 (還沒送到的回答, 還有沒有在等的)。
+    交接給別人的回答不算，免得同專案每個對話都被叫醒。"""
+    mine = [q for q in build_state(active_only=True)['questions'] if q.get('session') == session_id]
+    pairs = [(q, a) for q in mine for a in q['answers'] if not a['delivered']]
+    waiting = any(not q['closed'] and (not q['answers'] or any(not a['delivered'] for a in q['answers']))
+                  for q in mine)
+    return pairs, waiting
 
 
 def watch_log(message):
@@ -1760,31 +1881,42 @@ def cmd_watch(args):
     這裡不標「已送達」，答案仍由 hook 或 inbox take 交出去，叫醒沒成功也不會弄丟回答。
     """
     data = read_hook_input()
+    if data.get('agent_id'):
+        return  # 子代理停下不算這個對話停下
     session = data.get('session_id') or os.environ.get('CLAUDE_CODE_SESSION_ID', '')
-    cwd = data.get('cwd') or os.getcwd()
     short = session[:8]
-    if not session or session_ended(session) or not has_open_items(session):
+    if not session or session_ended(session) or not own_status(session)[1]:
         return  # 沒有在等的題目：馬上結束，不佔資源
     token = uuid.uuid4().hex
     try:
         watch_file(session).write_text(token, encoding='utf-8')
     except OSError:
         return
-    project = project_of(cwd)
+    turn = checked = None  # 上次看的時候，接手記號檔和事件檔的樣子
+    first = True
     deadline = time.time() + args.max_seconds if args.max_seconds else None
     watch_log('watch 開始 %s pid=%d' % (short, os.getpid()))
     while True:
         try:
-            if watch_file(session).read_text(encoding='utf-8') != token:
-                watch_log('watch 被新的取代 %s' % short)
-                return  # 同一個對話又停下一次，新的 watcher 接手
+            now_turn = file_sig(watch_file(session))
+            if now_turn != turn or now_turn is None:
+                if watch_file(session).read_text(encoding='utf-8') != token:
+                    watch_log('watch 被新的取代 %s' % short)
+                    return  # 同一個對話又停下一次，新的 watcher 接手
+                turn = now_turn
         except OSError:
             return
         if session_ended(session):
             watch_log('watch 結束：對話已結束 %s' % short)
             return
-        woken = already_woken(session)
-        pairs = [(q, a) for q, a in own_deliverable(session, cwd, project) if a['event_id'] not in woken]
+        # 回答、收起、刪除都會動到事件檔：它沒變就沒有新東西，這一輪什麼檔都不用打開
+        sig = file_sig(events_path())
+        pairs, waiting = [], True
+        if first or sig != checked:
+            first, checked = False, sig
+            pairs, waiting = own_status(session)
+            woken = already_woken(session)
+            pairs = [(q, a) for q, a in pairs if a['event_id'] not in woken]
         if pairs:
             ids = sorted({q['id'] for q, _ in pairs})
             sys.stderr.write('收件匣：使用者剛回覆了 %d 則（%s）。請跑 inbox take 取回並照回覆處理；'
@@ -1793,7 +1925,7 @@ def cmd_watch(args):
             remember_woken(session, [a['event_id'] for _, a in pairs])
             watch_log('watch 叫醒 %s：%s' % (short, ' '.join(ids)))
             sys.exit(2)
-        if not has_open_items(session):
+        if not waiting:
             watch_log('watch 結束：題目都收起了 %s' % short)
             return
         if deadline and time.time() > deadline:
@@ -1944,6 +2076,10 @@ def main(argv=None):
     p.set_defaults(func=cmd_show)
     p = sub.add_parser('take', help='取出這個 session 的新回覆')
     p.set_defaults(func=cmd_take)
+    p = sub.add_parser('recent', help='最近已交給 agent 的回覆原文（懷疑漏收時查）')
+    p.add_argument('--count', type=int, default=10)
+    p.add_argument('--all', action='store_true', help='不限這個專案')
+    p.set_defaults(func=cmd_recent)
     p = sub.add_parser('wait', help='等到有新回覆才結束')
     p.add_argument('--timeout', type=int, default=1800)
     p.set_defaults(func=cmd_wait)
